@@ -26,6 +26,7 @@ If you run into problems, please open an [issue](https://github.com/study-overfl
 - [Data Preparation](#data-preparation)
 - [Evaluation Dimensions](#evaluation-dimensions)
 - [Trigger-Conditioned Scoring](#trigger-conditioned-scoring)
+- [Spatial 3D Return](#spatial-3d-return)
 - [Lighting Consistency](#lighting-consistency)
 - [Score Schema](#score-schema)
 - [Usage Reference](#usage-reference)
@@ -58,6 +59,7 @@ Both settings share the same `samples/{subset}/{sample_id}/` directory layout; a
 <a name="updates"></a>
 ## Updates
 
+- **Spatial update** — [Spatial 3D Return](#spatial-3d-return) replaces Epipolar in the benchmark. The old metric IDs remain available for reproducing prior runs. Spatial Reprojection is unchanged.
 - **Lighting update** — Both `environment.rendering_lighting` metrics now default to the [return-anchor method](#lighting-consistency). Use `--lighting-method legacy` to reproduce scores from the previous implementation.
 - **2026-06** — Initial public release: 12 metric implementations, MBench-A / MBench-T data adapter, canonical score schema, integrated VLM trigger judge, contract-validated CLI.
 
@@ -76,7 +78,8 @@ pip install -e .
 
 | Metric family | Required extras |
 |---|---|
-| Spatial epipolar / reprojection, object geometry | `numpy`, `opencv-python`, plus a precomputed camera-pose artifact (you can produce it with [DepthAnything v3](https://github.com/bytedance-seed/depth-anything-3)) |
+| Spatial 3D Return | `numpy`, `opencv-python`, and a [frame-aligned DA3 artifact](#spatial-3d-return) |
+| Spatial reprojection / legacy epipolar, object geometry | `numpy`, `opencv-python`, plus a precomputed camera-pose artifact (you can produce it with [DepthAnything v3](https://github.com/bytedance-seed/depth-anything-3)) |
 | Rendering style | `torch`, `torchvision`, `lpips`, `transformers` (DINOv2), VGG-19 weights |
 | Rendering lighting | `numpy`, `opencv-python`, and a [frame-aligned DA3 artifact](#lighting-consistency) (return-anchor method) |
 | Entity human (identity / appearance) | `insightface` (Buffalo_L), `torch`, `transformers` (DINOv2) |
@@ -96,23 +99,23 @@ pip install "groundingdino @ git+https://github.com/IDEA-Research/GroundingDINO.
 Verify the install:
 
 ```bash
-mbench list-metrics    # should print 23 registered metrics
+mbench list-metrics    # includes the two legacy Epipolar entries
 ```
 
 <a name="quick-start"></a>
 ## Quick Start
 
-Assuming your data is already laid out under `data/MBench-A-Setup/` (see the next section):
+Assuming your data is laid out under `data/MBench-A-Setup/` (see the next section) and you have prepared a [3D Return DA3 artifact](#spatial-3d-return) for each selected video:
 
 ```bash
 # 1. Validate that the metric's required fields are present on a few samples.
 mbench validate data/MBench-A-Setup \
-    --metrics mbencha.environment.spatial_epipolar \
+    --metrics mbencha.environment.spatial_3d_return \
     --models my_model --subsets environment --limit 4
 
 # 2. Run a real evaluation: one metric, one model.
 mbench eval data/MBench-A-Setup \
-    --metrics mbencha.environment.spatial_epipolar \
+    --metrics mbencha.environment.spatial_3d_return \
     --models my_model --subsets environment \
     --output runs/my_first_run
 ```
@@ -188,7 +191,7 @@ A `samples.jsonl` line per generated rollout:
 - `environment` / `human`: only `media.videos` is required; segment-level captions help the T-side trigger judge.
 
 DA3 camera-pose artifacts are produced externally — see [DA3](https://github.com/lemmingforever/DA3); MBench only consumes the resulting `results.npz`.
-The return-anchor Lighting metric requires additional frame alignment data; see [Lighting Consistency](#lighting-consistency).
+[Spatial 3D Return](#spatial-3d-return) and [return-anchor Lighting](#lighting-consistency) each require a dedicated DA3 artifact aligned to their respective frame samples.
 
 <a name="evaluation-dimensions"></a>
 ## Evaluation Dimensions
@@ -201,7 +204,7 @@ The 12 dimensions and their registration names:
 | | Human Appearance | `mbencha.entity.human_appearance_consistency` | `mbencht.entity.human_appearance_consistency` |
 | | Object Texture | `mbencha.entity.object_texture_consistency` | `mbencht.entity.object_texture_consistency` |
 | | Object Geometry | `mbencha.entity.object_geometry_consistency` | `mbencht.entity.object_geometry_consistency` |
-| **Environment** | Spatial Epipolar | `mbencha.environment.spatial_epipolar` | `mbencht.environment.spatial_epipolar` |
+| **Environment** | Spatial 3D Return | `mbencha.environment.spatial_3d_return` | `mbencht.environment.spatial_3d_return` |
 | | Spatial Reprojection | `mbencha.environment.spatial_reprojection` | `mbencht.environment.spatial_reprojection` |
 | | Rendering Style | `mbencha.environment.rendering_style` | `mbencht.environment.rendering_style` |
 | | Rendering Lighting | `mbencha.environment.rendering_lighting` | `mbencht.environment.rendering_lighting` |
@@ -244,6 +247,35 @@ mbench eval ... --vlm-judge openai-compatible \
 
 For ablation runs, pass `--ignore-trigger` to force the trigger gate off even when `--vlm-judge` is set.
 
+<a name="spatial-3d-return"></a>
+## Spatial 3D Return
+
+3D Return measures whether corresponding visible scene points occupy consistent 3D positions when the camera revisits a scene. From up to 32 uniformly sampled video frames, it chooses up to five non-overlapping early/late pairs from the first and last quarters, with at least half the sampled sequence between paired frames. It matches SIFT features in both directions (ratio test: 0.85), lifts them using depth and pose, and checks that both projected points are visible and within the image. A pair needs at least five such matches spanning at least three cells of an 8 × 6 grid. Each point's 3D distance is divided by the pair's median valid depth. The median within each cell and then the median across occupied cells gives the pair error. The arithmetic mean of valid pair errors is the video error $E$; video reliability is $\exp(-E)$.
+
+Prepare a dedicated NPZ from the exact generated video before running `mbench eval`. To reproduce the benchmark, DA3-GIANT-1.1 processes the sampled frames in independent chunks of up to 16 (`process_res=504`, `upper_bound_resize`, `saddle_balanced`).
+
+```bash
+python scripts/prepare_3d_return_da3.py --video /path/to/video.mp4 \
+    --output /path/to/spatial_3d_return_da3/results.npz
+```
+
+Place it at `models/{model_id}/artifacts/environment/{sample_id}/{condition_id}/spatial_3d_return_da3/results.npz` or set `artifacts.spatial_3d_return_da3.path` in the model's `samples.jsonl`. Evaluation decodes the video and verifies the NPZ's sampled frame indices and fingerprints. For compatibility with the historical benchmark, the scorer interprets DA3's native world-to-camera matrices as camera-to-world transforms and does not align the coordinate frames of independent chunks. Treat these scores as a spatial consistency proxy; the reconstructed points are not in a verified common physical coordinate system.
+
+```bash
+mbench eval data/MBench-A-Setup --metrics mbencha.environment.spatial_3d_return \
+    --models my_model --subsets environment --output runs/3d_return_a
+
+mbench eval data/MBench-T-Setup --metrics mbencht.environment.spatial_3d_return \
+    --models my_model --subsets environment \
+    --spatial-trigger-labels labels.jsonl --output runs/3d_return_t
+```
+
+Action uses the prescribed camera motion and has no semantic trigger. For Text, use `--spatial-trigger-labels` with the [Lighting label schema](#lighting-consistency) to replay recorded decisions, or pass `--vlm-judge openai-compatible` for new decisions. If no source is configured, all Text items are assumed triggered; use that mode only for smoke tests or ablations.
+
+In `summary.json`, `scores.score` averages video reliability over videos that triggered and have at least one valid pair. `trigger_coverage` is the share of videos that triggered (1 on Action), `geometry_coverage` is the share of triggered videos with a valid pair, and `effective_coverage` is the share of all selected videos that meet both conditions. The model's Table 2 value is `100 * scores.m_score`, the harmonic mean of reliability and effective coverage, scaled to 100. Untriggered videos or videos with no valid pair have no item score and still count toward coverage. A run with missing or mismatched inputs is incomplete and does not report an M-Score for the affected model.
+
+To reproduce older Epipolar scores, select `mbencha.environment.spatial_epipolar` or `mbencht.environment.spatial_epipolar` explicitly.
+
 <a name="lighting-consistency"></a>
 ## Lighting Consistency
 
@@ -282,7 +314,7 @@ For Table 2 reproduction, use the original generated videos, matching DA3 artifa
 <a name="score-schema"></a>
 ## Score Schema
 
-Metrics use the following canonical fields at the unit and item layers. Lighting adds coverage and `m_score` to its model summaries:
+Metrics use the following canonical fields at the unit and item layers. Spatial 3D Return and Lighting add coverage and `m_score` to their model summaries:
 
 | Key | Range | When present | Meaning |
 |---|---|---|---|
@@ -294,8 +326,8 @@ Metrics use the following canonical fields at the unit and item layers. Lighting
 Examples (after `mbench eval`):
 
 ```json
-// mbencha.environment.spatial_epipolar  units.jsonl line
-{"unit_id": "...__f12_f48", "scores": {"score": 0.5523, "score_raw": 2.964}}
+// mbencha.environment.spatial_3d_return  item scores
+{"score": 0.7788, "score_raw": 0.25}
 
 // mbencht.causal.progress_correctness  summary.json group
 {"score": 0.74, "score_raw": 3.7, "triggered": 1.0, "trigger_score": 0.6}
@@ -335,6 +367,7 @@ mbench eval <source> --metrics <csv> --output runs/<run_name>
     [--ignore-trigger]            # bypass VLM trigger gate (ablation only)
     [--lighting-method {return-anchor,legacy}]
     [--lighting-trigger-labels <JSONL>]
+    [--spatial-trigger-labels <JSONL>]
     [--no-progress-bar] [--quiet] [--no-log-file]
 ```
 
@@ -353,7 +386,7 @@ import mbench.cli; mbench.cli._bootstrap()    # register all built-in plugins
 
 adapter = adapter_registry.get("mbench-dir")
 items = adapter.load("data/MBench-A-Setup", subsets=["environment"], limit=4)
-metric = metric_registry.get("mbencha.environment.spatial_epipolar")
+metric = metric_registry.get("mbencha.environment.spatial_3d_return")
 aggregator = aggregator_registry.get("mean")
 
 summary = run_eval(items, [metric], aggregator, "runs/python_api_demo")

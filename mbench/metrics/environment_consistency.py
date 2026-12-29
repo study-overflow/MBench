@@ -32,6 +32,7 @@ from mbench.metrics.environment_calculations import (
 )
 from mbench.metrics.metric_math import finite_mean
 from mbench.metrics.lighting_metric import ReturnAnchorLightingMetric
+from mbench.metrics.spatial_return_metric import Spatial3DReturnMetric, TSpatial3DReturnMetric
 from mbench.metrics.video_io import first_video_path, sample_bgr_frames
 
 ENV_TRIGGER_SCORE_KEYS = (
@@ -593,6 +594,7 @@ def _cached_style_metric_bundle() -> "_StyleMetricBundle":
 
 
 A_ENVIRONMENT_METRICS = (
+    Spatial3DReturnMetric,
     SpatialEpipolarMetric,
     SpatialReprojectionMetric,
     RenderingStyleConsistencyMetric,
@@ -1036,6 +1038,7 @@ def _v_environment_pair_unit(
 
 
 T_ENVIRONMENT_METRICS = (
+    TSpatial3DReturnMetric,
     TSpatialEpipolarMetric,
     TSpatialReprojectionMetric,
     TRenderingStyleConsistencyMetric,

@@ -179,6 +179,13 @@ def cmd_eval(args: argparse.Namespace) -> None:
             metric_kwargs["lighting_trigger_labels"] = load_lighting_trigger_labels(args.lighting_trigger_labels)
         except (ValueError, OSError) as exc:
             sys.exit(f"Could not load Lighting trigger labels: {exc}")
+    if args.spatial_trigger_labels is not None:
+        from mbench.metrics.lighting_metric import load_lighting_trigger_labels
+
+        try:
+            metric_kwargs["spatial_trigger_labels"] = load_lighting_trigger_labels(args.spatial_trigger_labels)
+        except (ValueError, OSError) as exc:
+            sys.exit(f"Could not load Spatial 3D Return trigger labels: {exc}")
 
     log_file: str | None = None
     if not getattr(args, "no_log_file", False):
@@ -255,6 +262,10 @@ def main(argv: list[str] | None = None) -> None:
         "--lighting-trigger-labels", type=Path,
         help="Use recorded Text Lighting decisions (JSONL; model_id, item_id, triggered).",
     )
+    p_eval.add_argument(
+        "--spatial-trigger-labels", type=Path,
+        help="Use recorded Text environment decisions for 3D Return (JSONL; model_id, item_id, triggered).",
+    )
     p_eval.add_argument("--skip-validation", action="store_true", help="Skip contract validation (unsafe, use only if you know what you're doing)")
     p_eval.add_argument(
         "--quiet",
@@ -320,6 +331,11 @@ def main(argv: list[str] | None = None) -> None:
             parser.error("--lighting-trigger-labels requires return-anchor Lighting without --ignore-trigger")
         if "mbencht.environment.rendering_lighting" not in _csv_arg(args.metrics):
             parser.error("--lighting-trigger-labels requires mbencht.environment.rendering_lighting")
+    if getattr(args, "spatial_trigger_labels", None) is not None:
+        if args.ignore_trigger:
+            parser.error("--spatial-trigger-labels is incompatible with --ignore-trigger")
+        if "mbencht.environment.spatial_3d_return" not in _csv_arg(args.metrics):
+            parser.error("--spatial-trigger-labels requires mbencht.environment.spatial_3d_return")
     if args.command is None:
         parser.print_help()
         sys.exit(1)

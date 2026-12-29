@@ -1,9 +1,9 @@
 # MBench Demo
 
-End-to-end smoke test that covers the registered metrics on both sides:
+End-to-end smoke test that covers the current benchmark metrics on both sides:
 8 real samples (4 MBench-A action-conditioned + 4 MBench-T text-conditioned),
 spanning all four subsets (`causal` / `environment` / `human` / `object`),
-and 23 registered metrics (12 on the A side + 11 on the T side).
+and 23 benchmark metrics (12 on the A side + 11 on the T side).
 
 `run_demo.sh` evaluates each metric independently and prints a categorized
 summary so you can see at a glance which metrics produced real scores and
@@ -28,6 +28,7 @@ demo/
     │       ├── outputs/<subset>/<sid>/<cond>/video.mp4   ← gitignored
     │       └── artifacts/<subset>/<sid>/<cond>/
     │           ├── da3/results.npz          ← gitignored
+    │           ├── spatial_3d_return_da3/results.npz ← prepare separately for 3D Return
     │           └── lighting_da3/results.npz ← prepare separately for Lighting
     └── t/                     # MBench-T subset (longcat, 4 items, same shape)
 ```
@@ -48,7 +49,7 @@ metadata only and need to repopulate the heavy files (see *Heavy files* below).
 
 The sample table refers to the DA3 artifacts in the original demo bundle. The
 three samples without them can skip spatial/geometry metrics. An existing artifact
-may still lack the frame-alignment data required by the current Lighting metric.
+may still lack the frame alignment required by 3D Return or Lighting.
 
 ## Running
 
@@ -61,6 +62,28 @@ bash demo/run_demo.sh
 Each metric prints `pass` / `skip <reason>` / `fail`, then a summary block.
 Per-metric outputs land under `demo/output/<side>/<metric>/`, and the raw
 stdout for each metric lands under `demo/output/logs/<side>__<metric>.log`.
+
+## Testing Spatial 3D Return
+
+Use `scripts/prepare_3d_return_da3.py` to prepare a separate, aligned NPZ for
+the exact generated environment video. Save it as
+`spatial_3d_return_da3/results.npz` under the corresponding artifact directory
+shown above. See the [3D Return setup instructions](../README.md#spatial-3d-return).
+The original demo DA3 artifacts were prepared for other metrics.
+
+```bash
+mbench eval demo/dataset/a --metrics mbencha.environment.spatial_3d_return \
+    --subsets environment --output demo/output/3d_return_a
+
+mbench eval demo/dataset/t --metrics mbencht.environment.spatial_3d_return \
+    --subsets environment --output demo/output/3d_return_t
+```
+
+The Text command assumes triggered items for a smoke test. Use recorded labels
+with `--spatial-trigger-labels` or configure the VLM judge for a trigger-conditioned run.
+Videos with too few visible matches in every candidate frame pair receive no
+individual score. For older results, the same commands can explicitly select
+`mbencha.environment.spatial_epipolar` or `mbencht.environment.spatial_epipolar`.
 
 ## Testing Lighting
 
@@ -100,9 +123,11 @@ are present, and the evidence in the videos. There is no fixed pass/skip total.
 | `no GPU / CUDA driver`                        | T-prompt_interaction (OpenCLIP)    | Run on a CUDA host, or wait for the CPU code path |
 | `VLM judge not configured (--vlm-judge)`      | state_progress × 2, progress_correctness × 2 | `export MBENCH_VLM_BASE_URL=… MBENCH_VLM_API_KEY=… MBENCH_VLM_MODEL=…` and add `--vlm-judge openai-compatible` to the eval command |
 | `missing DA3 artifact`                        | object_geometry × 2                | Download the DA3 pack (see below) and copy `results.npz` into the matching `artifacts/<subset>/<sid>/<cond>/da3/` directory |
+| Missing or mismatched 3D Return artifact      | A/T spatial_3d_return              | Prepare a frame-aligned NPZ from the exact generated video and set `artifacts.spatial_3d_return_da3.path` |
+| No valid 3D Return pair                      | A/T spatial_3d_return              | Check the pair metadata for too few visible matches or too little grid coverage; keep these items in the coverage denominator |
 | Missing or mismatched Lighting artifact       | A/T rendering_lighting            | Prepare a frame-aligned NPZ from the exact generated video and set `artifacts.lighting_da3.path` |
 | No valid return anchor                        | A/T rendering_lighting            | Check the item status for no departure, no return, or insufficient overlap; keep these items in coverage |
-| `SIFT/DA3: no valid frame-pair scores`        | A spatial_epipolar / spatial_reprojection / rendering_style on `matrix_game_2` | A 25-second `left_then_right_25s` rollout has very little camera-direction overlap; this is a real downstream "metric saw no usable evidence" outcome (not a bug). Try a `*_360`/`*_720` condition for these dimensions instead. |
+| `SIFT/DA3: no valid frame-pair scores`        | A spatial_reprojection / rendering_style on `matrix_game_2` | A 25-second `left_then_right_25s` rollout has very little camera-direction overlap. Check a condition with more overlap. |
 | `no valid items` (catch-all)                  | A-entity × 3, A/T-object_texture, A-prompt_interaction | Usually a downstream signal-not-found case (no face/object track recovered, or CLIP segment count mismatch). See the per-metric log under `demo/output/logs/`. |
 
 ## Heavy files (videos / DA3) — cloud-drive download
@@ -125,9 +150,8 @@ demo/dataset/a/samples/causal/a00110_01560/source_video.mp4
 ...
 ```
 
-Then run `bash demo/run_demo.sh`. The original bundle can be used with the
-other metrics as before. For the return-anchor Lighting metric, check that the
-NPZ includes the frame-alignment data or prepare a dedicated Lighting NPZ as above.
+Then run `bash demo/run_demo.sh`. For Spatial 3D Return and return-anchor
+Lighting, also prepare the frame-aligned NPZs described above.
 
 ## Output layout (per metric)
 
@@ -143,7 +167,7 @@ demo/output/
         └── summary.json             # aggregated per-model
 ```
 
-For return-anchor Lighting, `summary.json` gives mean reliability, coverage, and
-the model-level `m_score` for complete runs. The item `score` is per-video
-reliability. See the [project README](../README.md#lighting-consistency) for how
-to read these fields.
+For [Spatial 3D Return](../README.md#spatial-3d-return) and [return-anchor
+Lighting](../README.md#lighting-consistency), `summary.json` gives mean
+reliability, coverage, and the model-level `m_score` for complete runs. The
+item `score` is per-video reliability.

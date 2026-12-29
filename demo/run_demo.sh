@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # MBench end-to-end demo
 #
-# Runs every registered MBench metric on 4 demo samples per side (8 total),
+# Runs the current benchmark metrics on 4 demo samples per side (8 total),
 # covering all four subsets (causal / environment / human / object) on both
 # MBench-A and MBench-T.
 #
@@ -61,7 +61,7 @@ A_METRICS=(
   "mbencha.entity.human_appearance_consistency"
   "mbencha.entity.object_texture_consistency"
   "mbencha.entity.object_geometry_consistency"
-  "mbencha.environment.spatial_epipolar"
+  "mbencha.environment.spatial_3d_return"
   "mbencha.environment.spatial_reprojection"
   "mbencha.environment.rendering_style"
   "mbencha.environment.rendering_lighting"
@@ -75,7 +75,7 @@ T_METRICS=(
   "mbencht.entity.human_appearance_consistency"
   "mbencht.entity.object_texture_consistency"
   "mbencht.entity.object_geometry_consistency"
-  "mbencht.environment.spatial_epipolar"
+  "mbencht.environment.spatial_3d_return"
   "mbencht.environment.spatial_reprojection"
   "mbencht.environment.rendering_style"
   "mbencht.environment.rendering_lighting"
@@ -94,7 +94,7 @@ run_metric() {
   local log_file="$LOG_DIR/${side}__${metric}.log"
 
   local metric_args=()
-  if [[ "$metric" == *.rendering_lighting ]]; then
+  if [[ "$metric" == *.rendering_lighting || "$metric" == *.spatial_3d_return ]]; then
     metric_args=(--subsets environment)
   fi
 
@@ -124,6 +124,10 @@ run_metric() {
       local cause="no valid items"
       if grep -q "missing=artifacts.da3" "$log_file"; then cause="missing DA3 artifact"; fi
       if grep -qi 'missing DA3 lighting artifact\|unreadable DA3 lighting artifact' "$log_file"; then cause="missing or unaligned Lighting DA3 artifact"; fi
+      if [[ "$metric" == *.spatial_3d_return && -f "$items_file" ]]; then
+        if grep -q '"status": "artifact_error"' "$items_file"; then cause="missing or unaligned 3D Return DA3 artifact"; fi
+        if grep -q '"status": "no_valid_pairs"' "$items_file"; then cause="3D Return: no valid frame pairs"; fi
+      fi
       if grep -q "no valid frame-pair scores" "$log_file"; then cause="SIFT/DA3: no valid frame-pair scores"; fi
       if grep -q "missing required keyword argument: judge" "$log_file"; then cause="VLM judge not configured (--vlm-judge)"; fi
       if grep -q "NVIDIA driver" "$log_file"; then cause="no GPU / CUDA driver"; fi
