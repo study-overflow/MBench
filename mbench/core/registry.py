@@ -87,6 +87,10 @@ class Metric(ABC):
     unit_type: str = "item"
     score_keys: tuple[str, ...] = ()
 
+    def applies_to(self, item: EvaluationItem) -> bool:
+        """Whether this item is in scope for the metric."""
+        return True
+
     @property
     def eval_contract(self) -> InputContract:
         """Fields required to call evaluate; stricter requirements can remain in validate."""

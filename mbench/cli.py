@@ -149,6 +149,10 @@ def cmd_eval(args: argparse.Namespace) -> None:
     metrics = _selected_metrics(args)
     aggregator = aggregator_registry.get(args.aggregator)
     metric_kwargs: dict[str, Any] = {}
+    if args.text_interaction_model is not None:
+        metric_kwargs["text_interaction_model"] = args.text_interaction_model
+    if args.text_interaction_device is not None:
+        metric_kwargs["text_interaction_device"] = args.text_interaction_device
     if getattr(args, "vlm_judge", None):
         if args.vlm_judge != "openai-compatible":
             raise ValueError(f"Unsupported VLM judge: {args.vlm_judge}")
@@ -258,6 +262,14 @@ def main(argv: list[str] | None = None) -> None:
     p_eval.add_argument("--output", required=True, help="Output directory for results")
     p_eval.add_argument("--aggregator", default="mean", help="Aggregator name (default: mean)")
     _add_lighting_method_arg(p_eval)
+    p_eval.add_argument(
+        "--text-interaction-model",
+        help="Local checkpoint path or Hugging Face ID (default: Qwen/Qwen3-VL-4B-Thinking).",
+    )
+    p_eval.add_argument(
+        "--text-interaction-device",
+        help="PyTorch device for the Text Interaction VLM (default: cuda:0).",
+    )
     p_eval.add_argument(
         "--lighting-trigger-labels", type=Path,
         help="Use recorded Text Lighting decisions (JSONL; model_id, item_id, triggered).",

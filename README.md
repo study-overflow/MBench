@@ -28,6 +28,7 @@ If you run into problems, please open an [issue](https://github.com/study-overfl
 - [Trigger-Conditioned Scoring](#trigger-conditioned-scoring)
 - [Spatial 3D Return](#spatial-3d-return)
 - [Lighting Consistency](#lighting-consistency)
+- [Text Interaction](#text-interaction)
 - [Score Schema](#score-schema)
 - [Usage Reference](#usage-reference)
 - [Output Layout](#output-layout)
@@ -61,6 +62,7 @@ Both settings share the same `samples/{subset}/{sample_id}/` directory layout; a
 
 - **Spatial update** — [Spatial 3D Return](#spatial-3d-return) replaces Epipolar in the benchmark. The old metric IDs remain available for reproducing prior runs. Spatial Reprojection is unchanged.
 - **Lighting update** — Both `environment.rendering_lighting` metrics now default to the [return-anchor method](#lighting-consistency). Use `--lighting-method legacy` to reproduce scores from the previous implementation.
+- **Text Interaction update** — [MBench-T Text Interaction](#text-interaction) now uses Qwen3-VL-4B to assign an independent score to each video.
 - **2026-06** — Initial public release: 12 metric implementations, MBench-A / MBench-T data adapter, canonical score schema, integrated VLM trigger judge, contract-validated CLI.
 
 <a name="installation"></a>
@@ -84,14 +86,16 @@ pip install -e .
 | Rendering lighting | `numpy`, `opencv-python`, and a [frame-aligned DA3 artifact](#lighting-consistency) (return-anchor method) |
 | Entity human (identity / appearance) | `insightface` (Buffalo_L), `torch`, `transformers` (DINOv2) |
 | Entity object (texture / geometry) | `groundingdino`, `segment-anything-2`, `transformers` (DINOv2) |
-| Causal text / action interaction | `open_clip_torch` |
+| MBench-A Prompt Interaction | `open_clip_torch` |
+| MBench-T Text Interaction | CUDA-enabled PyTorch and `pip install -e '.[text-interaction]'` |
 | Causal self-evolution (state / correctness) | An OpenAI-compatible VLM endpoint |
 
 A typical full setup:
 
 ```bash
 pip install torch torchvision torchaudio   # match your CUDA
-pip install opencv-python lpips transformers open_clip_torch insightface
+pip install -e '.[text-interaction]'
+pip install lpips open_clip_torch insightface
 pip install "segment-anything-2 @ git+https://github.com/facebookresearch/segment-anything-2.git"
 pip install "groundingdino @ git+https://github.com/IDEA-Research/GroundingDINO.git"
 ```
@@ -228,7 +232,7 @@ A model can game a memory benchmark by generating static, overly conservative co
 
 | Setting | Trigger source | Default behaviour |
 |---|---|---|
-| **MBench-T** | A VLM judge over 8 uniformly sampled frames + caption segments | OFF; opt in by passing `--vlm-judge openai-compatible` |
+| **MBench-T metrics with a semantic trigger** | A VLM judge over 8 uniformly sampled frames + caption segments | OFF; opt in by passing `--vlm-judge openai-compatible` |
 | **MBench-A** | Not used (action-conditioned rollouts deterministically actuate the memory challenge — paper §App) | Always OFF, even if `--vlm-judge` is passed |
 
 Configure the VLM via CLI flags or environment variables:
@@ -311,17 +315,51 @@ For each model, `summary.json` reports `scores.score` as mean reliability among 
 
 For Table 2 reproduction, use the original generated videos, matching DA3 artifacts and recorded Text labels with the same item selection. For earlier releases, use `--lighting-method legacy` on either setting.
 
+<a name="text-interaction"></a>
+## Text Interaction
+
+`mbencht.causal.prompt_interaction` scores how well each generated video follows its five ordered captions. It passes up to 16 uniformly sampled RGB frames as a video input to [Qwen3-VL-4B-Thinking](https://huggingface.co/Qwen/Qwen3-VL-4B-Thinking), retaining the source frame indices and frame rate. Each caption corresponds to one fifth of the video. The judge rates whether the requested event is absent or contradicted, partially fulfilled or mistimed, or clearly present in the expected interval and order. Ratings cover the events and the requested camera or environment interactions; visual polish does not affect the rubric. The per-video `score` is the sum of the five ratings divided by their maximum possible total, in `[0, 1]`. Each video is judged independently, and there is no separate semantic trigger. The MBench-A Prompt Interaction implementation still uses OpenCLIP.
+
+Install CUDA-enabled PyTorch for your GPU, then install the metric's extras:
+
+```bash
+pip install -e '.[text-interaction]'
+
+mbench eval data/MBench-T-Setup --metrics mbencht.causal.prompt_interaction \
+    --models my_model --subsets causal --output runs/text_interaction
+```
+
+The default checkpoint is `Qwen/Qwen3-VL-4B-Thinking` and the default device is `cuda:0`. Set `--text-interaction-model /path/to/Qwen3-VL-4B-Thinking` to use a local copy, or `--text-interaction-device cuda:1` to select another GPU. No VLM API is needed. Only causal items are scored, including when the same run evaluates other subsets.
+
+The `score` in the metric's `items.jsonl` is per-video reliability. For a complete model run, `summary.json` reports `scores.score` as the arithmetic mean $S$ over the selected videos and `scores.m_score` as $2S/(1+S)$, the harmonic mean of $S$ and fixed coverage of 1. Both are in `[0, 1]`; Table II reports `100 * scores.m_score`. Missing inputs or inference failures are marked invalid, and the affected model's summary omits `m_score`.
+
+<a name="text-interaction-results"></a>
+### Table II results
+
+The revised Text column uses 391 MBench-T causal samples for each of the eight continuation models. All 3,128 videos received a score.
+
+| Continuation model | Text M-Score (0–100) |
+|---|---:|
+| MemFlow | 89.81 |
+| Self Forcing | 88.17 |
+| SkyReels V2 | 89.42 |
+| LongLive | 91.16 |
+| Longcat-Video | 93.07 |
+| Cosmos-Predict 2.5 | 94.38 |
+| Causal Forcing | 90.23 |
+| Helios | 88.19 |
+
 <a name="score-schema"></a>
 ## Score Schema
 
-Metrics use the following canonical fields at the unit and item layers. Spatial 3D Return and Lighting add coverage and `m_score` to their model summaries:
+Metrics use the following canonical fields at the unit and item layers. Spatial 3D Return, Lighting, and MBench-T Text Interaction also report `m_score` in their model summaries:
 
 | Key | Range | When present | Meaning |
 |---|---|---|---|
 | `score` | [0, 1] | Always (when valid) | The normalised score. |
-| `score_raw` | native unit | Distance- or VLM-1-5-based metrics | Raw signal before normalisation; omitted when `raw == score`. |
-| `triggered` | {0.0, 1.0} | T-side metrics only | Whether the VLM trigger fired (0 → sample skipped from the reliability average). |
-| `trigger_score` | [0, 1] | T-side metrics only | Normalised VLM trigger confidence. |
+| `score_raw` | native unit | Metrics with a distinct raw score | Raw signal before normalisation, such as a distance or the sum of Text Interaction stage ratings. |
+| `triggered` | {0.0, 1.0} | T-side metrics with a semantic trigger | Whether the VLM trigger fired (0 → sample skipped from the reliability average). |
+| `trigger_score` | [0, 1] | T-side metrics with a semantic trigger | Normalised VLM trigger confidence. |
 
 Examples (after `mbench eval`):
 
@@ -368,6 +406,7 @@ mbench eval <source> --metrics <csv> --output runs/<run_name>
     [--lighting-method {return-anchor,legacy}]
     [--lighting-trigger-labels <JSONL>]
     [--spatial-trigger-labels <JSONL>]
+    [--text-interaction-model <PATH_OR_HF_ID>] [--text-interaction-device <DEVICE>]
     [--no-progress-bar] [--quiet] [--no-log-file]
 ```
 

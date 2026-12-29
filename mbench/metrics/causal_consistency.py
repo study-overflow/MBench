@@ -11,7 +11,6 @@ Taxonomy:
 
 from __future__ import annotations
 
-from functools import lru_cache
 from typing import Any
 
 import numpy as np
@@ -29,6 +28,10 @@ from mbench.metrics.causal_calculations import (
     evaluate_causal_state_progress_context,
 )
 from mbench.metrics.environment_calculations import load_da3_data
+from mbench.metrics.text_interaction_metric import (
+    T_CAUSAL_PROMPT_INTERACTION_METRIC,
+    TPromptInteractionConsistencyMetric,
+)
 from mbench.metrics.video_io import first_video_path
 
 # =============================================================================
@@ -39,8 +42,6 @@ A_CAUSAL_CAMERA_INTERACTION_METRIC = "mbencha.causal.camera_interaction"
 A_CAUSAL_PROMPT_INTERACTION_METRIC = "mbencha.causal.prompt_interaction"
 A_CAUSAL_STATE_PROGRESS_METRIC = "mbencha.causal.state_progress"
 A_CAUSAL_PROGRESS_CORRECTNESS_METRIC = "mbencha.causal.progress_correctness"
-
-T_CAUSAL_PROMPT_INTERACTION_METRIC = "mbencht.causal.prompt_interaction"
 
 T_CAUSAL_TRIGGER_SCORE_KEYS = ("triggered", "trigger_score")
 T_CAUSAL_STATE_PROGRESS_SCORE_KEYS = T_CAUSAL_TRIGGER_SCORE_KEYS + (
@@ -53,12 +54,7 @@ T_CAUSAL_PROGRESS_CORRECTNESS_SCORE_KEYS = T_CAUSAL_TRIGGER_SCORE_KEYS + (
     "progress_correctness",
     "reliability_score",
 )
-T_CAUSAL_PROMPT_INTERACTION_SCORE_KEYS = (
-    "triggered",
-    "trigger_score",
-    "clip_score",
-    "num_frames",
-)
+A_CAUSAL_PROMPT_INTERACTION_SCORE_KEYS = ("clip_score", "num_frames")
 
 
 def _prompt_context_from_item(item: EvaluationItem, *, fallback_caption: str | None = None) -> Any:
@@ -254,10 +250,10 @@ class PromptInteractionConsistencyMetric(Metric):
     name = A_CAUSAL_PROMPT_INTERACTION_METRIC
     description = (
         "Prompt interaction consistency via OpenCLIP; video duration is split evenly "
-        "across prompt segments (same rule as MBench-T)."
+        "across prompt segments."
     )
     unit_type = "prompt_segment"
-    score_keys = T_CAUSAL_PROMPT_INTERACTION_SCORE_KEYS
+    score_keys = A_CAUSAL_PROMPT_INTERACTION_SCORE_KEYS
 
     contract = InputContract.from_field_paths(
         required=["media.videos"],
@@ -330,128 +326,6 @@ A_CAUSAL_PROGRESS_CORRECTNESS_SCORE_KEYS = (
     "progress_correctness",
     "reliability_score",
 )
-
-
-# =============================================================================
-# MBench-T — interaction
-# =============================================================================
-
-
-@lru_cache(maxsize=4)
-def _cached_clip_scorer(device: str) -> CLIPSegmentScorer:
-    return CLIPSegmentScorer(device=device)
-
-
-class TPromptInteractionConsistencyMetric(Metric):
-    name = T_CAUSAL_PROMPT_INTERACTION_METRIC
-    description = "MBench-T prompt interaction via CLIP over caption-aligned temporal segments."
-    unit_type = "caption_segment"
-    score_keys = T_CAUSAL_PROMPT_INTERACTION_SCORE_KEYS
-    contract = InputContract.from_field_paths(
-        required=["media.videos"],
-        optional=["annotations.prompt", "annotations.prompt_segments", "metadata.caption_segments"],
-    )
-
-    def evaluate(self, item: EvaluationItem, **kwargs: Any) -> list[UnitResult]:
-        try:
-            from mbench.metrics.trigger import judge_vlm_trigger_for_item
-
-            context = _prompt_context_from_item(item)
-            prompts = list(context.caption_segments)
-            if not prompts:
-                return [self._invalid(item, "missing prompt or caption_segments")]
-            trigger = judge_vlm_trigger_for_item(
-                item,
-                kwargs,
-                context=context,
-                metric_name=self.name,
-                trigger_kind="prompt_interaction",
-            )
-            scorer = kwargs.get("clip_scorer") or _cached_clip_scorer(str(kwargs.get("device", "cuda")))
-            segment_scores = compute_caption_segment_clip_scores(
-                first_video_path(item),
-                prompts,
-                scorer=scorer,
-                num_samples_per_segment=int(kwargs.get("num_samples_per_segment", 8)),
-            )
-            return [UnitResult(
-                item_id=item.item_id,
-                metric=self.name,
-                unit_type=self.unit_type,
-                unit_id=f"{item.item_id}__caption_segment_{record['segment_idx']}",
-                scores={
-                    "triggered": 1.0 if trigger.triggered else 0.0,
-                    "trigger_score": float(trigger.score),
-                    "clip_score": float(record["clip_score"]),
-                    "num_frames": float(record["num_frames"]),
-                },
-                valid=bool(record["num_frames"] > 0),
-                metadata={
-                    "model_id": item.model_id,
-                    "sample_id": context.sample_id,
-                    "condition_id": context.metadata.get("condition_id"),
-                    "prompt": record["prompt"],
-                    "segment_idx": record["segment_idx"],
-                    "start_time": record["start_time"],
-                    "end_time": record["end_time"],
-                    "trigger_reason": trigger.reason,
-                    "trigger_confidence": trigger.confidence,
-                    "vlm_trigger_metadata": trigger.metadata,
-                },
-            ) for record in segment_scores]
-        except Exception as e:
-            return [self._invalid(item, str(e))]
-
-    def aggregate_item(self, item: EvaluationItem, units: list[UnitResult]) -> ItemResult:
-        valid_units = [unit for unit in units if unit.valid and "clip_score" in unit.scores]
-        if not units:
-            return ItemResult(
-                item_id=item.item_id,
-                model_id=item.model_id,
-                metric=self.name,
-                scores={},
-                num_units=0,
-                valid=False,
-                error="no prompt interaction unit result",
-            )
-        if not valid_units:
-            return ItemResult(
-                item_id=item.item_id,
-                model_id=item.model_id,
-                metric=self.name,
-                scores={},
-                num_units=len(units),
-                valid=False,
-                error=units[0].error,
-            )
-        clip_scores = [float(unit.scores["clip_score"]) for unit in valid_units]
-        trigger_values = [float(unit.scores["trigger_score"]) for unit in units if "trigger_score" in unit.scores]
-        triggered = max(float(unit.scores.get("triggered", 0.0)) for unit in units)
-        return ItemResult(
-            item_id=item.item_id,
-            model_id=item.model_id,
-            metric=self.name,
-            scores={
-                "triggered": triggered,
-                "trigger_score": round(sum(trigger_values) / len(trigger_values), 6) if trigger_values else 0.0,
-                "clip_score": round(sum(clip_scores) / len(clip_scores), 6),
-                "num_segments": float(len(valid_units)),
-            },
-            num_units=len(units),
-            valid=True,
-        )
-
-    def _invalid(self, item: EvaluationItem, error: str) -> UnitResult:
-        return UnitResult(
-            item_id=item.item_id,
-            metric=self.name,
-            unit_type=self.unit_type,
-            unit_id=f"{item.item_id}__prompt_interaction",
-            scores={},
-            valid=False,
-            error=error,
-        )
-
 
 
 # =============================================================================

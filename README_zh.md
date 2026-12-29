@@ -28,6 +28,7 @@
 - [Trigger-Conditioned 打分](#trigger-conditioned-scoring)
 - [三维回访一致性](#spatial-3d-return)
 - [光照一致性](#lighting-consistency)
+- [文本交互](#text-interaction)
 - [分数 Schema](#score-schema)
 - [使用参考](#usage-reference)
 - [输出结构](#output-layout)
@@ -61,6 +62,7 @@ MBench 把"长视频记忆能力"这件事形式化为三条正交的能力线�
 
 - **空间指标更新** — [三维回访一致性（Spatial 3D Return）](#spatial-3d-return)取代基准中的 Epipolar 指标。旧指标 ID 仍可用于复现此前结果，Spatial Reprojection 不变。
 - **光照指标更新** — 两侧的 `environment.rendering_lighting` 默认使用[返回视角锚点法](#lighting-consistency)。复现旧版分数时传入 `--lighting-method legacy`。
+- **文本交互指标更新** — [MBench-T 文本交互](#text-interaction)改用 Qwen3-VL-4B 对每条视频独立评分。
 - **2026-06** — 首次公开发布：12 个 metric 实现、MBench-A / MBench-T 数据适配器、canonical 分数 schema、内嵌 VLM trigger judge、契约校验 CLI。
 
 <a name="installation"></a>
@@ -84,14 +86,16 @@ pip install -e .
 | 渲染光照 | `numpy`、`opencv-python`、[与视频帧对齐的 DA3 文件](#lighting-consistency)（返回视角锚点法） |
 | Entity human（identity / appearance） | `insightface`（Buffalo_L）、`torch`、`transformers`（DINOv2） |
 | Entity object（texture / geometry） | `groundingdino`、`segment-anything-2`、`transformers`（DINOv2） |
-| Causal 文本 / 动作交互 | `open_clip_torch` |
+| MBench-A Prompt Interaction | `open_clip_torch` |
+| MBench-T 文本交互 | 支持 CUDA 的 PyTorch，以及 `pip install -e '.[text-interaction]'` |
 | Causal self-evolution（state / correctness） | OpenAI 兼容协议的 VLM endpoint |
 
 典型完整安装：
 
 ```bash
 pip install torch torchvision torchaudio   # 选择匹配你的 CUDA 版本
-pip install opencv-python lpips transformers open_clip_torch insightface
+pip install -e '.[text-interaction]'
+pip install lpips open_clip_torch insightface
 pip install "segment-anything-2 @ git+https://github.com/facebookresearch/segment-anything-2.git"
 pip install "groundingdino @ git+https://github.com/IDEA-Research/GroundingDINO.git"
 ```
@@ -228,7 +232,7 @@ DA3 相机位姿 artifact 在外部生成 —— 见 [DA3](https://github.com/le
 
 | 设定 | Trigger 来源 | 默认行为 |
 |---|---|---|
-| **MBench-T** | VLM judge 对 8 帧均匀采样 + caption 分段做判定 | 默认关闭；通过 `--vlm-judge openai-compatible` 显式启用 |
+| **使用语义触发的 MBench-T 指标** | VLM judge 对 8 帧均匀采样 + caption 分段做判定 | 默认关闭；通过 `--vlm-judge openai-compatible` 显式启用 |
 | **MBench-A** | 不使用（动作条件 rollout 在物理上确定性地触发记忆挑战 —— 论文 §App） | 永远关闭，即使传 `--vlm-judge` 也不调 trigger |
 
 通过命令行参数或环境变量配置 VLM：
@@ -311,17 +315,37 @@ mbench eval data/MBench-T-Setup \
 
 复现 Table 2 时，请使用原评测生成视频、与之对应的 DA3 文件、记录好的 Text 标签和相同的样本范围。两侧都可以通过 `--lighting-method legacy` 复现旧算法。
 
+<a name="text-interaction"></a>
+## 文本交互
+
+`mbencht.causal.prompt_interaction` 衡量生成视频是否按顺序实现五段文本指令。评测时从视频中均匀采样最多 16 帧 RGB 图像，保留原始帧索引和帧率，以视频形式输入 [Qwen3-VL-4B-Thinking](https://huggingface.co/Qwen/Qwen3-VL-4B-Thinking)。每段指令对应视频时长的五分之一。评测器逐段区分事件缺失或与指令相反、部分实现或时间错位、以及在预期时段和顺序中清晰实现。评分关注事件和指令所要求的相机或环境交互，画面美观度不计入。将五段得分之和除以可能的最高总分，得到 `[0, 1]` 范围内的单视频 `score`。每条视频独立评分，无需单独做语义触发判定。MBench-A 的 Prompt Interaction 仍使用 OpenCLIP。
+
+先安装支持 CUDA 的 PyTorch，再安装该指标所需的额外依赖：
+
+```bash
+pip install -e '.[text-interaction]'
+
+mbench eval data/MBench-T-Setup --metrics mbencht.causal.prompt_interaction \
+    --models my_model --subsets causal --output runs/text_interaction
+```
+
+默认使用 `Qwen/Qwen3-VL-4B-Thinking` 权重和 `cuda:0`。用 `--text-interaction-model /path/to/Qwen3-VL-4B-Thinking` 可指定本地权重，用 `--text-interaction-device cuda:1` 可选择另一块 GPU。该指标不需要 VLM API，即使同时评测其他子集，也只对 causal 样本打分。
+
+指标目录下 `items.jsonl` 的 `score` 是单视频分数。一个模型的全部所选视频都成功评分时，`summary.json` 的 `scores.score` 为视频分数的算术平均值 $S$，`scores.m_score` 为 $S$ 和固定覆盖率 1 的调和平均 $2S/(1+S)$。两项均为 `[0, 1]`，Table II 报告 `100 * scores.m_score`。缺失输入或推理失败会标为无效，受影响的模型不报告 `m_score`。
+
+新版 Table II 的 Text 列覆盖 8 个模型，每个模型 391 个 MBench-T causal 样本，3,128 条视频均成功评分。各模型得分见 [Table II 结果](./README.md#text-interaction-results)。
+
 <a name="score-schema"></a>
 ## 分数 Schema
 
-两侧的指标在 unit 和 item 层共用以下分数字段。三维回访与光照还会在模型汇总中报告覆盖率和 `m_score`。
+两侧的指标在 unit 和 item 层共用以下分数字段。三维回访、光照和 MBench-T 文本交互还会在模型汇总中报告 `m_score`。
 
 | Key | 取值范围 | 何时存在 | 含义 |
 |---|---|---|---|
 | `score` | [0, 1] | 始终（valid 时） | 归一化后的分数。 |
-| `score_raw` | 各自原始单位 | 距离类 / VLM 1-5 分类 metric | 归一化前的原始信号；当 `raw == score` 时省略。 |
-| `triggered` | {0.0, 1.0} | 仅 T 侧 metric | VLM trigger 是否触发（0 → 该样本不参与 reliability 平均）。 |
-| `trigger_score` | [0, 1] | 仅 T 侧 metric | VLM trigger 置信度的归一化值。 |
+| `score_raw` | 各自原始单位 | 有独立原始分数的指标 | 归一化前的原始分数，如距离或文本交互各阶段评分之和。 |
+| `triggered` | {0.0, 1.0} | 使用语义触发的 T 侧指标 | VLM trigger 是否触发（0 → 该样本不参与 reliability 平均）。 |
+| `trigger_score` | [0, 1] | 使用语义触发的 T 侧指标 | VLM trigger 置信度的归一化值。 |
 
 实例（`mbench eval` 执行后）：
 
@@ -368,6 +392,7 @@ mbench eval <source> --metrics <csv> --output runs/<run_name>
     [--lighting-method {return-anchor,legacy}]
     [--lighting-trigger-labels <JSONL>]
     [--spatial-trigger-labels <JSONL>]
+    [--text-interaction-model <PATH_OR_HF_ID>] [--text-interaction-device <DEVICE>]
     [--no-progress-bar] [--quiet] [--no-log-file]
 ```
 

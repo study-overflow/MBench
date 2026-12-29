@@ -20,6 +20,11 @@
 #   export MBENCH_VLM_MODEL=...
 # (Otherwise T-side trigger-gated metrics report raw-only scores; see the
 # "Trigger gating" section in the top-level README.)
+#
+# To also run Qwen Text Interaction, install the text-interaction extra on a
+# CUDA host and set MBENCH_DEMO_TEXT_INTERACTION=1. Optional:
+#   export MBENCH_TEXT_INTERACTION_MODEL=/path/to/Qwen3-VL-4B-Thinking
+#   export MBENCH_TEXT_INTERACTION_DEVICE=cuda:1
 
 set -uo pipefail
 
@@ -93,12 +98,25 @@ run_metric() {
   local out_dir="$OUT_ROOT/$side/$metric"
   local log_file="$LOG_DIR/${side}__${metric}.log"
 
+  printf "[demo] %s / %-50s " "$side" "$metric"
   local metric_args=()
   if [[ "$metric" == *.rendering_lighting || "$metric" == *.spatial_3d_return ]]; then
     metric_args=(--subsets environment)
+  elif [[ "$metric" == mbencht.causal.prompt_interaction ]]; then
+    if [[ "${MBENCH_DEMO_TEXT_INTERACTION:-0}" != 1 ]]; then
+      printf "— skip  (Qwen Text Interaction disabled)\n"
+      SKIP+=("$side/$metric — Qwen Text Interaction disabled")
+      return
+    fi
+    metric_args=(--subsets causal)
+    if [[ -n "${MBENCH_TEXT_INTERACTION_MODEL:-}" ]]; then
+      metric_args+=(--text-interaction-model "$MBENCH_TEXT_INTERACTION_MODEL")
+    fi
+    if [[ -n "${MBENCH_TEXT_INTERACTION_DEVICE:-}" ]]; then
+      metric_args+=(--text-interaction-device "$MBENCH_TEXT_INTERACTION_DEVICE")
+    fi
   fi
 
-  printf "[demo] %s / %-50s " "$side" "$metric"
   if "${MBENCH[@]}" eval "$data_dir" \
        --metrics "$metric" \
        "${metric_args[@]}" \

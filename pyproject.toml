@@ -17,6 +17,17 @@ classifiers = [
 ]
 dependencies = []
 
+[project.optional-dependencies]
+text-interaction = [
+    "accelerate>=1.10,<2",
+    "numpy>=1.24",
+    "opencv-python>=4.6,<5",
+    "PyYAML>=6",
+    "torch>=2.5",
+    "torchvision>=0.20",
+    "transformers==5.2.0",
+]
+
 [project.scripts]
 mbench = "mbench.cli:main"
 
@@ -32,3 +43,6 @@ Leaderboard = "https://huggingface.co/spaces/study-overflow/MBench_Leaderboard"
 [build-system]
 requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["mbench", "mbench.*"]

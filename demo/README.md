@@ -111,6 +111,29 @@ is no per-video score, which is an expected outcome. Add `--lighting-method
 legacy` to either command to exercise the former metric, and omit the Lighting
 label flag in legacy mode.
 
+## Testing Text Interaction
+
+The Text Interaction demo scores the causal sample's generated video with
+Qwen3-VL-4B-Thinking. Install CUDA-enabled PyTorch first, then run the following
+from the repository root:
+
+```bash
+pip install -e '.[text-interaction]'
+
+mbench eval demo/dataset/t --metrics mbencht.causal.prompt_interaction \
+    --subsets causal --output demo/output/text_interaction
+```
+
+The first run downloads the checkpoint if it is not cached. To use local weights,
+add `--text-interaction-model /path/to/Qwen3-VL-4B-Thinking`. The default device is
+`cuda:0`; select a different GPU with `--text-interaction-device`. The scorer
+needs no DA3 artifact or VLM API.
+
+The full demo skips this metric by default to avoid the download. Run
+`MBENCH_DEMO_TEXT_INTERACTION=1 bash demo/run_demo.sh` to include it.
+Set `MBENCH_TEXT_INTERACTION_MODEL` or `MBENCH_TEXT_INTERACTION_DEVICE` to
+override the full demo's checkpoint or device.
+
 ## Interpreting skips
 
 The number of metrics that pass depends on the installed extras, which artifacts
@@ -120,7 +143,8 @@ are present, and the evidence in the videos. There is no fixed pass/skip total.
 |----------------------------------------------|---|---|
 | `missing Python dep (insightface)`            | T-human × 2, A-human × 2 (silent) | `pip install insightface onnxruntime` and download the `buffalo_l` ArcFace pack |
 | `missing Python dep (lpips)`                  | T-rendering_style                  | `pip install lpips` (downloads VGG weights on first call) |
-| `no GPU / CUDA driver`                        | T-prompt_interaction (OpenCLIP)    | Run on a CUDA host, or wait for the CPU code path |
+| `Qwen Text Interaction disabled`              | T-prompt_interaction               | Install the Text Interaction extras on a CUDA host and run with `MBENCH_DEMO_TEXT_INTERACTION=1` |
+| `no GPU / CUDA driver`                        | A-prompt_interaction, T-prompt_interaction | Run on a CUDA host |
 | `VLM judge not configured (--vlm-judge)`      | state_progress × 2, progress_correctness × 2 | `export MBENCH_VLM_BASE_URL=… MBENCH_VLM_API_KEY=… MBENCH_VLM_MODEL=…` and add `--vlm-judge openai-compatible` to the eval command |
 | `missing DA3 artifact`                        | object_geometry × 2                | Download the DA3 pack (see below) and copy `results.npz` into the matching `artifacts/<subset>/<sid>/<cond>/da3/` directory |
 | Missing or mismatched 3D Return artifact      | A/T spatial_3d_return              | Prepare a frame-aligned NPZ from the exact generated video and set `artifacts.spatial_3d_return_da3.path` |
@@ -167,7 +191,7 @@ demo/output/
         └── summary.json             # aggregated per-model
 ```
 
-For [Spatial 3D Return](../README.md#spatial-3d-return) and [return-anchor
-Lighting](../README.md#lighting-consistency), `summary.json` gives mean
-reliability, coverage, and the model-level `m_score` for complete runs. The
-item `score` is per-video reliability.
+For [Spatial 3D Return](../README.md#spatial-3d-return), [return-anchor
+Lighting](../README.md#lighting-consistency), and [MBench-T Text
+Interaction](../README.md#text-interaction), `summary.json` includes the
+model-level `m_score` for complete runs. The item `score` is per-video reliability.
