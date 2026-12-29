@@ -26,6 +26,7 @@
 - [数据准备](#data-preparation)
 - [评测维度](#evaluation-dimensions)
 - [Trigger-Conditioned 打分](#trigger-conditioned-scoring)
+- [光照一致性](#lighting-consistency)
 - [分数 Schema](#score-schema)
 - [使用参考](#usage-reference)
 - [输出结构](#output-layout)
@@ -57,6 +58,7 @@ MBench 把"长视频记忆能力"这件事形式化为三条正交的能力线�
 <a name="updates"></a>
 ## 更新日志
 
+- **光照指标更新** — 两侧的 `environment.rendering_lighting` 默认使用[返回视角锚点法](#lighting-consistency)。复现旧版分数时传入 `--lighting-method legacy`。
 - **2026-06** — 首次公开发布：12 个 metric 实现、MBench-A / MBench-T 数据适配器、canonical 分数 schema、内嵌 VLM trigger judge、契约校验 CLI。
 
 <a name="installation"></a>
@@ -76,7 +78,7 @@ pip install -e .
 |---|---|
 | 空间 epipolar / reprojection、object 几何 | `numpy`、`opencv-python`，以及预先算好的相机位姿 artifact(可以使用[DepthAnything v3](https://github.com/bytedance-seed/depth-anything-3)得到) |
 | 渲染风格 | `torch`、`torchvision`、`lpips`、`transformers`（DINOv2）、VGG-19 权重 |
-| 渲染光照 | `opencv-python` |
+| 渲染光照 | `numpy`、`opencv-python`、[与视频帧对齐的 DA3 文件](#lighting-consistency)（返回视角锚点法） |
 | Entity human（identity / appearance） | `insightface`（Buffalo_L）、`torch`、`transformers`（DINOv2） |
 | Entity object（texture / geometry） | `groundingdino`、`segment-anything-2`、`transformers`（DINOv2） |
 | Causal 文本 / 动作交互 | `open_clip_torch` |
@@ -146,7 +148,7 @@ data/MBench-{A|T}-Setup/
     ├── samples.jsonl                 # 每条 (sample × condition) 一行
     ├── outputs/{subset}/{sample_id}/{condition_id}/video.mp4
     └── artifacts/{subset}/{sample_id}/{condition_id}/da3/results.npz
-                                      # 仅 spatial / object-geometry / causal-action 类 metric 需要
+                                      # spatial / object-geometry / causal-action 类 metric 使用
 ```
 
 四个 subset（`human`、`object`、`environment`、`causal`）与 metric 的子集一一对应。目前，`condition_id` 在 MBench-A 下是 `{action}_{length}`（如 `left_then_right_25s`、`forward_then_backward_10s`），在 MBench-T 下固定为字符串 `text`。你可以根据自己的要求补充新的条件（比如新的相机运动轨迹条件）。
@@ -186,6 +188,7 @@ paths:
 - `environment` / `human`：仅 `media.videos` 必填；分段 caption 有助于 T 侧 trigger 判定。
 
 DA3 相机位姿 artifact 在外部生成 —— 见 [DA3](https://github.com/lemmingforever/DA3)；MBench 只消费它产出的 `results.npz`。
+新版光照指标还需要帧对齐信息，见[光照一致性](#lighting-consistency)。
 
 <a name="evaluation-dimensions"></a>
 ## 评测维度
@@ -241,6 +244,41 @@ mbench eval ... --vlm-judge openai-compatible \
 
 消融场景下传 `--ignore-trigger`，可强制跳过 trigger 门控，即便 `--vlm-judge` 已传也照旁路。
 
+<a name="lighting-consistency"></a>
+## 光照一致性
+
+`mbencha.environment.rendering_lighting` 和 `mbencht.environment.rendering_lighting` 沿用原有 ID，使用同一套算法。检测相机离开和返回后，选出一个共同锚点视角，再用深度和相机位姿估计哪些像素对应同一处可见表面。每帧至少需要 1,000 个不同的像素匹配及 3% 的重叠面积，每段视频至少需要 12 个有效帧。基于匹配像素比较亮度，可以减少相机移动引起的构图变化对分数的影响。
+
+视频 `score` 为 $\operatorname{sigmoid}(-0.3z_{\mathrm{exp}}-0.7z_{\mathrm{flicker}})$，范围为 `[0, 1]`，越高越好。两项分别度量 CIELAB 全局明度漂移和随时间变化的闪烁。标准化使用新版 Table 2 为 Text 和 Action 各自固定的均值和标准差，不会按当前评测批次重估。曝光、闪烁、空间亮度残差和色度偏移四项原始诊断值保存在样本元数据中。
+
+请在 `mbench eval` 之前单独准备 DA3 文件。光照指标所用的 NPZ 必须包含 `depth`、`intrinsics`、`extrinsics`、`source_frame_indices` 和 `source_frame_fingerprints`；其中源帧索引和解码像素指纹必须与 MBench 对输入视频均匀采样得到的最多 40 帧一致。将文件保存至 `models/{model_id}/artifacts/environment/{sample_id}/{condition_id}/lighting_da3/results.npz`，或在模型的 `samples.jsonl` 中用 `artifacts.lighting_da3.path` 指定其他路径。若 `artifacts.da3` 指向的现有文件也通过相同检查，同样可用。
+
+```bash
+python scripts/prepare_lighting_da3.py --video /path/to/video.mp4 \
+    --output /path/to/lighting_da3/results.npz
+```
+
+DA3 安装和制备参数见 `python scripts/prepare_lighting_da3.py --help`。为复现 Table 2，v1 沿用原评测的做法：DA3 按每 8 帧独立推理，评分器将 DA3 原生的 world-to-camera 矩阵按 camera-to-world 解释。请保留 DA3 输出的原始矩阵。修正外参约定或对齐不同分块会改变结果，需要另立指标版本并重新标定。
+
+```bash
+# Action：无语义 trigger，仍需通过几何返回检查。
+mbench eval data/MBench-A-Setup \
+    --metrics mbencha.environment.rendering_lighting \
+    --models my_model --subsets environment --output runs/lighting_a
+
+# Text：读取记录好的语义 trigger 标签以复现评测。
+mbench eval data/MBench-T-Setup \
+    --metrics mbencht.environment.rendering_lighting \
+    --models my_model --subsets environment \
+    --lighting-trigger-labels labels.jsonl --output runs/lighting_t
+```
+
+标签文件须覆盖所选的全部 Text 样本，按 `(model_id, item_id)` 匹配，例如 `{"model_id":"my_model","item_id":"environment:scene_001:text","triggered":true}`；`trigger_score` 可选。也可用 `--vlm-judge openai-compatible` 重新判定，但新判定结果可能与 Table 2 记录的标签不同。未提供任何标签或判定器，以及使用 `--ignore-trigger` 的运行，只适用于消融。
+
+每个模型的 `summary.json` 中，`scores.score` 是通过语义触发并具备有效锚点比较的样本的平均可靠性。`trigger_coverage` 是触发样本占比（Action 固定为 `1`），`pose_coverage` 是已触发样本中具备有效锚点比较的比例，`effective_coverage` 是同时满足两项条件的样本在全部应评样本中的比例。Table 2 的光照分数是 `100 * scores.m_score`，其中 `m_score` 是平均可靠性和有效覆盖率的调和平均。语义未触发或者几何上无法评估的样本没有视频分数。文件缺失、文件不匹配或 judge 报错会单独记录；有这类错误的模型不输出 `m_score`。
+
+复现 Table 2 时，请使用原评测生成视频、与之对应的 DA3 文件、记录好的 Text 标签和相同的样本范围。两侧都可以通过 `--lighting-method legacy` 复现旧算法。
+
 <a name="score-schema"></a>
 ## 分数 Schema
 
@@ -279,6 +317,7 @@ mbench list-metrics
 
 ```bash
 mbench validate <source> --metrics <csv> [--models …] [--subsets …] [--limit N]
+    [--lighting-method {return-anchor,legacy}]
 ```
 
 任何契约不满足都会非零退出。
@@ -294,6 +333,8 @@ mbench eval <source> --metrics <csv> --output runs/<run_name>
        --vlm-n-frames 8 --vlm-max-retries 3]
     [--workers N]                 # item 维度并行
     [--ignore-trigger]            # 旁路 VLM trigger 门控（仅消融用）
+    [--lighting-method {return-anchor,legacy}]
+    [--lighting-trigger-labels <JSONL>]
     [--no-progress-bar] [--quiet] [--no-log-file]
 ```
 

@@ -39,6 +39,7 @@ class ItemResult:
     num_units: int = 0
     valid: bool = True
     error: str | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -84,7 +85,10 @@ class ResultWriter:
         items_path = metric_dir / "items.jsonl"
         with open(items_path, "w", encoding="utf-8") as f:
             for i in items:
-                f.write(json.dumps(asdict(i), ensure_ascii=False, default=_serialize) + "\n")
+                row = asdict(i)
+                if not i.metadata:
+                    del row["metadata"]
+                f.write(json.dumps(row, ensure_ascii=False, default=_serialize) + "\n")
 
         summary_path = metric_dir / "summary.json"
         with open(summary_path, "w", encoding="utf-8") as f:

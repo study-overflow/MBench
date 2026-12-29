@@ -26,6 +26,7 @@ If you run into problems, please open an [issue](https://github.com/study-overfl
 - [Data Preparation](#data-preparation)
 - [Evaluation Dimensions](#evaluation-dimensions)
 - [Trigger-Conditioned Scoring](#trigger-conditioned-scoring)
+- [Lighting Consistency](#lighting-consistency)
 - [Score Schema](#score-schema)
 - [Usage Reference](#usage-reference)
 - [Output Layout](#output-layout)
@@ -57,6 +58,7 @@ Both settings share the same `samples/{subset}/{sample_id}/` directory layout; a
 <a name="updates"></a>
 ## Updates
 
+- **Lighting update** — Both `environment.rendering_lighting` metrics now default to the [return-anchor method](#lighting-consistency). Use `--lighting-method legacy` to reproduce scores from the previous implementation.
 - **2026-06** — Initial public release: 12 metric implementations, MBench-A / MBench-T data adapter, canonical score schema, integrated VLM trigger judge, contract-validated CLI.
 
 <a name="installation"></a>
@@ -76,7 +78,7 @@ pip install -e .
 |---|---|
 | Spatial epipolar / reprojection, object geometry | `numpy`, `opencv-python`, plus a precomputed camera-pose artifact (you can produce it with [DepthAnything v3](https://github.com/bytedance-seed/depth-anything-3)) |
 | Rendering style | `torch`, `torchvision`, `lpips`, `transformers` (DINOv2), VGG-19 weights |
-| Rendering lighting | `opencv-python` |
+| Rendering lighting | `numpy`, `opencv-python`, and a [frame-aligned DA3 artifact](#lighting-consistency) (return-anchor method) |
 | Entity human (identity / appearance) | `insightface` (Buffalo_L), `torch`, `transformers` (DINOv2) |
 | Entity object (texture / geometry) | `groundingdino`, `segment-anything-2`, `transformers` (DINOv2) |
 | Causal text / action interaction | `open_clip_torch` |
@@ -146,7 +148,7 @@ data/MBench-{A|T}-Setup/
     ├── samples.jsonl                 # one line per (sample × condition) generation
     ├── outputs/{subset}/{sample_id}/{condition_id}/video.mp4
     └── artifacts/{subset}/{sample_id}/{condition_id}/da3/results.npz
-                                      # only required for spatial / object-geometry / causal-action metrics
+                                      # used by spatial / object-geometry / causal-action metrics
 ```
 
 The four subsets (`human`, `object`, `environment`, `causal`) match the metric subsets one-to-one. Currently `condition_id` is `{action}_{length}` for MBench-A (e.g. `left_then_right_25s`, `forward_then_backward_10s`) and the literal string `text` for MBench-T. You are free to add new conditions of your own (e.g. new camera-trajectory conditions).
@@ -186,6 +188,7 @@ A `samples.jsonl` line per generated rollout:
 - `environment` / `human`: only `media.videos` is required; segment-level captions help the T-side trigger judge.
 
 DA3 camera-pose artifacts are produced externally — see [DA3](https://github.com/lemmingforever/DA3); MBench only consumes the resulting `results.npz`.
+The return-anchor Lighting metric requires additional frame alignment data; see [Lighting Consistency](#lighting-consistency).
 
 <a name="evaluation-dimensions"></a>
 ## Evaluation Dimensions
@@ -241,10 +244,45 @@ mbench eval ... --vlm-judge openai-compatible \
 
 For ablation runs, pass `--ignore-trigger` to force the trigger gate off even when `--vlm-judge` is set.
 
+<a name="lighting-consistency"></a>
+## Lighting Consistency
+
+The existing `mbencha.environment.rendering_lighting` and `mbencht.environment.rendering_lighting` IDs use the same algorithm. It selects a common anchor view from a detected camera departure and return, then uses depth and pose to estimate which pixels correspond to the same visible surfaces. A frame needs at least 1,000 distinct pixel matches and 3% overlap; a video needs at least 12 valid frames. Using matched pixels reduces the effect of changes in scene content as the camera moves.
+
+The video `score` is $\operatorname{sigmoid}(-0.3z_{\mathrm{exp}}-0.7z_{\mathrm{flicker}})$ on `[0, 1]` (higher is better). The two terms measure global CIELAB lightness drift and temporal flicker. They use the fixed mean and standard deviation for each setting from the revised Table 2 evaluation; evaluating a different batch does not refit these constants. The raw exposure, flicker, spatial residual, and chroma diagnostics are available in item metadata.
+
+Prepare DA3 outside `mbench eval`. The Lighting NPZ must contain `depth`, `intrinsics`, `extrinsics`, `source_frame_indices`, and `source_frame_fingerprints` for MBench's uniform sampling of up to 40 frames. The indices and decoded-frame fingerprints must match the input video. Save the file at `models/{model_id}/artifacts/environment/{sample_id}/{condition_id}/lighting_da3/results.npz`, or set `artifacts.lighting_da3.path` in the model's `samples.jsonl` to use a different path. An existing file under `artifacts.da3` can also be used if it passes the same checks.
+
+```bash
+python scripts/prepare_lighting_da3.py --video /path/to/video.mp4 \
+    --output /path/to/lighting_da3/results.npz
+```
+
+See `python scripts/prepare_lighting_da3.py --help` for the DA3 setup and options. To reproduce Table 2, v1 replays the historical DA3 preparation in independent 8-frame chunks and the reference scorer's convention of interpreting DA3's native world-to-camera matrices as camera-to-world. Keep the stored matrices as produced by DA3. Correcting the convention or the alignment between chunks changes the score and requires a new metric version and calibration.
+
+```bash
+# Action: no semantic trigger; the geometric return check still applies.
+mbench eval data/MBench-A-Setup \
+    --metrics mbencha.environment.rendering_lighting \
+    --models my_model --subsets environment --output runs/lighting_a
+
+# Text: use the recorded semantic trigger labels for a reproducible run.
+mbench eval data/MBench-T-Setup \
+    --metrics mbencht.environment.rendering_lighting \
+    --models my_model --subsets environment \
+    --lighting-trigger-labels labels.jsonl --output runs/lighting_t
+```
+
+The label file needs one record per selected Text item, keyed by `(model_id, item_id)` (e.g. `{"model_id":"my_model","item_id":"environment:scene_001:text","triggered":true}`). `trigger_score` is optional. Use `--vlm-judge openai-compatible` instead to generate new labels; a fresh run can differ from the recorded Table 2 labels. Without either source, or with `--ignore-trigger`, Text scores are for ablations only.
+
+For each model, `summary.json` reports `scores.score` as mean reliability among the items that triggered and have valid anchor comparisons. `trigger_coverage` counts the fraction that triggered (`1` on Action); `pose_coverage` counts the fraction of triggered items with valid anchor comparisons; `effective_coverage` counts the fraction of all intended items that both triggered and are valid. The Table 2 Lighting column is `100 * scores.m_score`, where `m_score` is the harmonic mean of reliability and effective coverage. Items that fail the semantic trigger or have no valid anchor receive no video score. Missing or mismatched artifacts and judge errors are reported separately, and an incomplete model run has no `m_score`.
+
+For Table 2 reproduction, use the original generated videos, matching DA3 artifacts and recorded Text labels with the same item selection. For earlier releases, use `--lighting-method legacy` on either setting.
+
 <a name="score-schema"></a>
 ## Score Schema
 
-Regardless of A or T, regardless of internal computation, every metric emits the **same** score shape at the unit, item, and summary layers:
+Metrics use the following canonical fields at the unit and item layers. Lighting adds coverage and `m_score` to its model summaries:
 
 | Key | Range | When present | Meaning |
 |---|---|---|---|
@@ -279,6 +317,7 @@ mbench list-metrics
 
 ```bash
 mbench validate <source> --metrics <csv> [--models …] [--subsets …] [--limit N]
+    [--lighting-method {return-anchor,legacy}]
 ```
 
 Any contract violation exits non-zero.
@@ -294,6 +333,8 @@ mbench eval <source> --metrics <csv> --output runs/<run_name>
        --vlm-n-frames 8 --vlm-max-retries 3]
     [--workers N]                 # parallel across items
     [--ignore-trigger]            # bypass VLM trigger gate (ablation only)
+    [--lighting-method {return-anchor,legacy}]
+    [--lighting-trigger-labels <JSONL>]
     [--no-progress-bar] [--quiet] [--no-log-file]
 ```
 

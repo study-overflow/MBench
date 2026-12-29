@@ -65,6 +65,7 @@ demo/dataset/**/source_video.mp4
 demo/dataset/**/first_frame.png
 demo/dataset/**/reference.png
 demo/dataset/**/da3/results.npz
+demo/dataset/**/lighting_da3/results.npz
 demo/output/
 
 # --- maintainer-only helpers (depend on private data/ runs/ exp/ that aren't shipped):
@@ -72,4 +73,5 @@ demo/output/
 #     scripts/ verifies the repo against ../runs and ../exp/analysis. Kept locally on
 #     the maintainer's disk; not pushed to the public repo. ---
 demo/_build_demo_data.py
-scripts/
+scripts/*
+!scripts/prepare_lighting_da3.py

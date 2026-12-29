@@ -205,6 +205,10 @@ class MBenchDirAdapter(DatasetAdapter):
         # Resolve media + artifact paths through the locator.
         media = self._resolve_media(raw.get("media", {}), model_id, locator)
         artifacts = self._resolve_artifacts(raw.get("artifacts", {}), model_id, locator)
+        if subset == "environment" and "lighting_da3" not in artifacts:
+            lighting_path = f"models/{model_id}/artifacts/{subset}/{sample_id}/{condition_id}/lighting_da3/results.npz"
+            if locator.exists(lighting_path):
+                artifacts["lighting_da3"] = {"path": locator.resolve(lighting_path), "format": "npz"}
         if "da3" not in artifacts:
             da3_relpath = f"artifacts/{subset}/{sample_id}/{condition_id}/da3/results.npz"
             if locator.exists(f"models/{model_id}/{da3_relpath}"):

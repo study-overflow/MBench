@@ -97,6 +97,24 @@ def _add_adapter_filter_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--limit", type=int, help="Stop loading after N filtered items")
 
 
+def _selected_metrics(args: argparse.Namespace) -> list:
+    from mbench.metrics.lighting_metric import ReturnAnchorLightingMetric
+
+    metrics = [metric_registry.get(name.strip()) for name in args.metrics.split(",")]
+    return [
+        type(metric)(lighting_method=args.lighting_method)
+        if isinstance(metric, ReturnAnchorLightingMetric) else metric
+        for metric in metrics
+    ]
+
+
+def _add_lighting_method_arg(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--lighting-method", choices=["return-anchor", "legacy"], default="return-anchor",
+        help="Lighting protocol (default: return-anchor; legacy reproduces mirrored-segment Lab).",
+    )
+
+
 def cmd_validate(args: argparse.Namespace) -> None:
     from mbench.core.pipeline import validate_items
 
@@ -104,7 +122,7 @@ def cmd_validate(args: argparse.Namespace) -> None:
     items = adapter.load(args.source, **_adapter_load_kwargs(args))
 
     metric_names = [n.strip() for n in args.metrics.split(",")]
-    metrics = [metric_registry.get(n) for n in metric_names]
+    metrics = _selected_metrics(args)
 
     errors = validate_items(items, metrics)
     if errors:
@@ -128,8 +146,7 @@ def cmd_eval(args: argparse.Namespace) -> None:
     if not args.quiet:
         print(f"Loaded {len(items)} items.", file=sys.stderr, flush=True)
 
-    metric_names = [n.strip() for n in args.metrics.split(",")]
-    metrics = [metric_registry.get(n) for n in metric_names]
+    metrics = _selected_metrics(args)
     aggregator = aggregator_registry.get(args.aggregator)
     metric_kwargs: dict[str, Any] = {}
     if getattr(args, "vlm_judge", None):
@@ -155,6 +172,13 @@ def cmd_eval(args: argparse.Namespace) -> None:
         metric_kwargs["judge"] = OpenAICompatMBenchTJudge(**judge_kwargs)
     if getattr(args, "ignore_trigger", False):
         metric_kwargs["ignore_trigger"] = True
+    if args.lighting_trigger_labels is not None:
+        from mbench.metrics.lighting_metric import load_lighting_trigger_labels
+
+        try:
+            metric_kwargs["lighting_trigger_labels"] = load_lighting_trigger_labels(args.lighting_trigger_labels)
+        except (ValueError, OSError) as exc:
+            sys.exit(f"Could not load Lighting trigger labels: {exc}")
 
     log_file: str | None = None
     if not getattr(args, "no_log_file", False):
@@ -217,6 +241,7 @@ def main(argv: list[str] | None = None) -> None:
     p_validate.add_argument("source", help="MBench-A/V dataset root (local path or hf://datasets/...)")
     p_validate.add_argument("--adapter", default="mbench-dir", help="Dataset adapter name (default: mbench-dir)")
     p_validate.add_argument("--metrics", required=True, help="Comma-separated metric names")
+    _add_lighting_method_arg(p_validate)
     _add_adapter_filter_args(p_validate)
 
     p_eval = sub.add_parser("eval", help="Run evaluation")
@@ -225,6 +250,11 @@ def main(argv: list[str] | None = None) -> None:
     p_eval.add_argument("--metrics", required=True, help="Comma-separated metric names")
     p_eval.add_argument("--output", required=True, help="Output directory for results")
     p_eval.add_argument("--aggregator", default="mean", help="Aggregator name (default: mean)")
+    _add_lighting_method_arg(p_eval)
+    p_eval.add_argument(
+        "--lighting-trigger-labels", type=Path,
+        help="Use recorded Text Lighting decisions (JSONL; model_id, item_id, triggered).",
+    )
     p_eval.add_argument("--skip-validation", action="store_true", help="Skip contract validation (unsafe, use only if you know what you're doing)")
     p_eval.add_argument(
         "--quiet",
@@ -285,6 +315,11 @@ def main(argv: list[str] | None = None) -> None:
     _add_adapter_filter_args(p_prepare)
 
     args = parser.parse_args(argv)
+    if getattr(args, "lighting_trigger_labels", None) is not None:
+        if args.lighting_method == "legacy" or args.ignore_trigger:
+            parser.error("--lighting-trigger-labels requires return-anchor Lighting without --ignore-trigger")
+        if "mbencht.environment.rendering_lighting" not in _csv_arg(args.metrics):
+            parser.error("--lighting-trigger-labels requires mbencht.environment.rendering_lighting")
     if args.command is None:
         parser.print_help()
         sys.exit(1)

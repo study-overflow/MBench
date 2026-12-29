@@ -87,6 +87,11 @@ class Metric(ABC):
     unit_type: str = "item"
     score_keys: tuple[str, ...] = ()
 
+    @property
+    def eval_contract(self) -> InputContract:
+        """Fields required to call evaluate; stricter requirements can remain in validate."""
+        return self.contract
+
     @abstractmethod
     def evaluate(self, item: EvaluationItem, **kwargs: Any) -> list[UnitResult]:
         ...
@@ -99,6 +104,12 @@ class Metric(ABC):
         identity, or all-pairs causal checks.
         """
         return mean_item_result(self.name, item, units)
+
+    def aggregate_summary(
+        self, items: list[ItemResult], aggregator: Aggregator
+    ) -> SummaryResult:
+        """Aggregate a run, defaulting to the selected generic aggregator."""
+        return aggregator.aggregate(self.name, items)
 
 
 class DatasetAdapter(ABC):

@@ -171,7 +171,7 @@ def run_eval(
             def _evaluate_with_contract(item: EvaluationItem, item_idx: int) -> tuple[int, list[UnitResult], ItemResult | None, bool]:
                 """Evaluate with contract validation. Returns (idx, units, item_result, skipped)."""
                 if not skip_validation:
-                    if not validate_contract(item, metric.contract).satisfied:
+                    if not validate_contract(item, metric.eval_contract).satisfied:
                         skipped_unit = UnitResult(
                             item_id=item.item_id, metric=metric.name,
                             unit_type="skipped_contract",
@@ -239,7 +239,7 @@ def run_eval(
                         to_file=True,
                     )
                     if not skip_validation:
-                        contract_result = validate_contract(item, metric.contract)
+                        contract_result = validate_contract(item, metric.eval_contract)
                         if not contract_result.satisfied:
                             skipped = UnitResult(
                                 item_id=item.item_id, metric=metric.name,
@@ -287,7 +287,7 @@ def run_eval(
 
             pbar.close()
 
-            summary = aggregator.aggregate(metric.name, all_items)
+            summary = metric.aggregate_summary(all_items, aggregator)
             writer.write_metric_results(metric.name, all_units, all_items, summary)
             run_summary[metric.name] = asdict(summary)
             metric_elapsed = time.monotonic() - metric_start

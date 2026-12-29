@@ -93,9 +93,15 @@ run_metric() {
   local out_dir="$OUT_ROOT/$side/$metric"
   local log_file="$LOG_DIR/${side}__${metric}.log"
 
+  local metric_args=()
+  if [[ "$metric" == *.rendering_lighting ]]; then
+    metric_args=(--subsets environment)
+  fi
+
   printf "[demo] %s / %-50s " "$side" "$metric"
   if "${MBENCH[@]}" eval "$data_dir" \
        --metrics "$metric" \
+       "${metric_args[@]}" \
        --output "$out_dir" \
        --quiet --no-progress-bar > "$log_file" 2>&1; then
     # Count valid items in items.jsonl. valid=False items also land there
@@ -117,6 +123,7 @@ run_metric() {
       # Sniff for the most likely cause from the log
       local cause="no valid items"
       if grep -q "missing=artifacts.da3" "$log_file"; then cause="missing DA3 artifact"; fi
+      if grep -qi 'missing DA3 lighting artifact\|unreadable DA3 lighting artifact' "$log_file"; then cause="missing or unaligned Lighting DA3 artifact"; fi
       if grep -q "no valid frame-pair scores" "$log_file"; then cause="SIFT/DA3: no valid frame-pair scores"; fi
       if grep -q "missing required keyword argument: judge" "$log_file"; then cause="VLM judge not configured (--vlm-judge)"; fi
       if grep -q "NVIDIA driver" "$log_file"; then cause="no GPU / CUDA driver"; fi

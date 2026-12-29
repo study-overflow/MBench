@@ -1,6 +1,6 @@
 # MBench Demo
 
-End-to-end smoke test that covers **every metric × every subset × both sides**:
+End-to-end smoke test that covers the registered metrics on both sides:
 8 real samples (4 MBench-A action-conditioned + 4 MBench-T text-conditioned),
 spanning all four subsets (`causal` / `environment` / `human` / `object`),
 and 23 registered metrics (12 on the A side + 11 on the T side).
@@ -26,7 +26,9 @@ demo/
     │   └── models/matrix_game_2/
     │       ├── samples.jsonl                 ← tracked (4 items)
     │       ├── outputs/<subset>/<sid>/<cond>/video.mp4   ← gitignored
-    │       └── artifacts/<subset>/<sid>/<cond>/da3/results.npz  ← gitignored
+    │       └── artifacts/<subset>/<sid>/<cond>/
+    │           ├── da3/results.npz          ← gitignored
+    │           └── lighting_da3/results.npz ← prepare separately for Lighting
     └── t/                     # MBench-T subset (longcat, 4 items, same shape)
 ```
 
@@ -44,13 +46,13 @@ metadata only and need to repopulate the heavy files (see *Heavy files* below).
 | human       | `mem_openhumanvid_9da45b…1a6023` / `right_then_left_25s` (DA3 ✗) | `mem_openhumanvid_784aff…b91b733` / `text` (DA3 ✗)   |
 | object      | `sample_115_b7816bd8` / `left_then_right_25s` (DA3 ✓)            | `vobj_sample_068_3f64c617` / `text` (DA3 ✓)          |
 
-5/8 samples ship with DA3 artifacts. The 3 without DA3 will skip
-spatial/geometry metrics with `missing DA3 artifact` (intentional — covers the
-"no DA3 yet" code path).
+The sample table refers to the DA3 artifacts in the original demo bundle. The
+three samples without them can skip spatial/geometry metrics. An existing artifact
+may still lack the frame-alignment data required by the current Lighting metric.
 
 ## Running
 
-From the `submission/` root:
+From the repository root:
 
 ```bash
 bash demo/run_demo.sh
@@ -60,32 +62,36 @@ Each metric prints `pass` / `skip <reason>` / `fail`, then a summary block.
 Per-metric outputs land under `demo/output/<side>/<metric>/`, and the raw
 stdout for each metric lands under `demo/output/logs/<side>__<metric>.log`.
 
-## Expected output (zero-dependency, no GPU, no VLM key)
+## Testing Lighting
 
-The script is designed to never crash. On a vanilla CPU machine with only
-`mbench`'s minimal dependencies installed, you should see exactly:
+Both Lighting IDs now use the return-anchor method. To test it with the demo,
+prepare a separate NPZ for each generated environment video using
+`scripts/prepare_lighting_da3.py` and save it as `lighting_da3/results.npz`
+under the corresponding artifact directory shown above. Follow the
+[Lighting setup instructions](../README.md#lighting-consistency) for details.
+Scoring can run on CPU once the artifacts have been prepared.
 
+```bash
+mbench eval demo/dataset/a --metrics mbencha.environment.rendering_lighting \
+    --subsets environment --output demo/output/lighting_a
+
+mbench eval demo/dataset/t --metrics mbencht.environment.rendering_lighting \
+    --subsets environment --output demo/output/lighting_t \
+    --lighting-trigger-labels labels.jsonl
 ```
-Passed (≥1 valid item with real score): 5
-  ✓ a/mbencha.environment.rendering_lighting (4/4)
-  ✓ a/mbencha.causal.camera_interaction      (3/3)
-  ✓ t/mbencht.environment.spatial_epipolar   (2/2)
-  ✓ t/mbencht.environment.spatial_reprojection (2/2)
-  ✓ t/mbencht.environment.rendering_lighting (4/4)
 
-Skipped (env/dep/data missing): 18
-  ... (categorized list with the missing dep / artifact / GPU / VLM)
+Action has no semantic trigger; Text takes a complete label file for the selected
+items or an explicitly configured `--vlm-judge openai-compatible`. For a
+judge-free Text smoke test, omit `--lighting-trigger-labels`; those scores are
+for debugging only. Without a valid camera return and sufficient overlap there
+is no per-video score, which is an expected outcome. Add `--lighting-method
+legacy` to either command to exercise the former metric, and omit the Lighting
+label flag in legacy mode.
 
-Failed (script/import error): 0
-```
+## Interpreting skips
 
-These 5 metrics are the ones whose entire dependency surface is
-`numpy + opencv + scipy + the bundled DA3 artifacts` — they verify that the
-plugin registry, dataset adapter, contract layer, eval pipeline, canonical
-score projection, mean aggregator, and result writer all work end-to-end on
-real MBench data.
-
-## Skip taxonomy: how to unlock the other 18 metrics
+The number of metrics that pass depends on the installed extras, which artifacts
+are present, and the evidence in the videos. There is no fixed pass/skip total.
 
 | Skip reason                                  | Affected metrics | How to unlock |
 |----------------------------------------------|---|---|
@@ -94,6 +100,8 @@ real MBench data.
 | `no GPU / CUDA driver`                        | T-prompt_interaction (OpenCLIP)    | Run on a CUDA host, or wait for the CPU code path |
 | `VLM judge not configured (--vlm-judge)`      | state_progress × 2, progress_correctness × 2 | `export MBENCH_VLM_BASE_URL=… MBENCH_VLM_API_KEY=… MBENCH_VLM_MODEL=…` and add `--vlm-judge openai-compatible` to the eval command |
 | `missing DA3 artifact`                        | object_geometry × 2                | Download the DA3 pack (see below) and copy `results.npz` into the matching `artifacts/<subset>/<sid>/<cond>/da3/` directory |
+| Missing or mismatched Lighting artifact       | A/T rendering_lighting            | Prepare a frame-aligned NPZ from the exact generated video and set `artifacts.lighting_da3.path` |
+| No valid return anchor                        | A/T rendering_lighting            | Check the item status for no departure, no return, or insufficient overlap; keep these items in coverage |
 | `SIFT/DA3: no valid frame-pair scores`        | A spatial_epipolar / spatial_reprojection / rendering_style on `matrix_game_2` | A 25-second `left_then_right_25s` rollout has very little camera-direction overlap; this is a real downstream "metric saw no usable evidence" outcome (not a bug). Try a `*_360`/`*_720` condition for these dimensions instead. |
 | `no valid items` (catch-all)                  | A-entity × 3, A/T-object_texture, A-prompt_interaction | Usually a downstream signal-not-found case (no face/object track recovered, or CLIP segment count mismatch). See the per-metric log under `demo/output/logs/`. |
 
@@ -117,8 +125,9 @@ demo/dataset/a/samples/causal/a00110_01560/source_video.mp4
 ...
 ```
 
-Then `bash demo/run_demo.sh` should reproduce the 5/18/0 split above (more
-metrics will pass once you also install the optional deps in the table).
+Then run `bash demo/run_demo.sh`. The original bundle can be used with the
+other metrics as before. For the return-anchor Lighting metric, check that the
+NPZ includes the frame-alignment data or prepare a dedicated Lighting NPZ as above.
 
 ## Output layout (per metric)
 
@@ -134,7 +143,7 @@ demo/output/
         └── summary.json             # aggregated per-model
 ```
 
-`summary.json` is what gets read by leaderboard tooling; the canonical
-schema is `{"score": float in [0,1], "score_raw"?: float}` on the A side and
-adds `{"triggered", "trigger_score"}` on the T side. See the project root
-README for the full canonical-schema spec.
+For return-anchor Lighting, `summary.json` gives mean reliability, coverage, and
+the model-level `m_score` for complete runs. The item `score` is per-video
+reliability. See the [project README](../README.md#lighting-consistency) for how
+to read these fields.
