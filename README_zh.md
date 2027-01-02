@@ -26,6 +26,9 @@
 - [数据准备](#data-preparation)
 - [评测维度](#evaluation-dimensions)
 - [Trigger-Conditioned 打分](#trigger-conditioned-scoring)
+- [三维回访一致性](#spatial-3d-return)
+- [光照一致性](#lighting-consistency)
+- [文本交互](#text-interaction)
 - [分数 Schema](#score-schema)
 - [使用参考](#usage-reference)
 - [输出结构](#output-layout)
@@ -57,6 +60,9 @@ MBench 把"长视频记忆能力"这件事形式化为三条正交的能力线�
 <a name="updates"></a>
 ## 更新日志
 
+- **空间指标更新** — [三维回访一致性（Spatial 3D Return）](#spatial-3d-return)取代基准中的 Epipolar 指标。旧指标 ID 仍可用于复现此前结果，Spatial Reprojection 不变。
+- **光照指标更新** — 两侧的 `environment.rendering_lighting` 默认使用[返回视角锚点法](#lighting-consistency)。复现旧版分数时传入 `--lighting-method legacy`。
+- **文本交互指标更新** — [MBench-T 文本交互](#text-interaction)改用 Qwen3-VL-4B 对每条视频独立评分。
 - **2026-06** — 首次公开发布：12 个 metric 实现、MBench-A / MBench-T 数据适配器、canonical 分数 schema、内嵌 VLM trigger judge、契约校验 CLI。
 
 <a name="installation"></a>
@@ -74,19 +80,22 @@ pip install -e .
 
 | Metric 类别 | 所需额外依赖 |
 |---|---|
-| 空间 epipolar / reprojection、object 几何 | `numpy`、`opencv-python`，以及预先算好的相机位姿 artifact(可以使用[DepthAnything v3](https://github.com/bytedance-seed/depth-anything-3)得到) |
+| 三维回访一致性 | `numpy`、`opencv-python`、[与视频帧对齐的 DA3 文件](#spatial-3d-return) |
+| 空间 reprojection / 旧版 epipolar、物体几何 | `numpy`、`opencv-python`，以及预先算好的相机位姿文件（可用 [DepthAnything v3](https://github.com/bytedance-seed/depth-anything-3) 生成） |
 | 渲染风格 | `torch`、`torchvision`、`lpips`、`transformers`（DINOv2）、VGG-19 权重 |
-| 渲染光照 | `opencv-python` |
+| 渲染光照 | `numpy`、`opencv-python`、[与视频帧对齐的 DA3 文件](#lighting-consistency)（返回视角锚点法） |
 | Entity human（identity / appearance） | `insightface`（Buffalo_L）、`torch`、`transformers`（DINOv2） |
 | Entity object（texture / geometry） | `groundingdino`、`segment-anything-2`、`transformers`（DINOv2） |
-| Causal 文本 / 动作交互 | `open_clip_torch` |
+| MBench-A Prompt Interaction | `open_clip_torch` |
+| MBench-T 文本交互 | 支持 CUDA 的 PyTorch，以及 `pip install -e '.[text-interaction]'` |
 | Causal self-evolution（state / correctness） | OpenAI 兼容协议的 VLM endpoint |
 
 典型完整安装：
 
 ```bash
 pip install torch torchvision torchaudio   # 选择匹配你的 CUDA 版本
-pip install opencv-python lpips transformers open_clip_torch insightface
+pip install -e '.[text-interaction]'
+pip install lpips open_clip_torch insightface
 pip install "segment-anything-2 @ git+https://github.com/facebookresearch/segment-anything-2.git"
 pip install "groundingdino @ git+https://github.com/IDEA-Research/GroundingDINO.git"
 ```
@@ -94,23 +103,23 @@ pip install "groundingdino @ git+https://github.com/IDEA-Research/GroundingDINO.
 验证安装：
 
 ```bash
-mbench list-metrics    # 应输出 23 个已注册 metric
+mbench list-metrics    # 也会列出两项旧版 Epipolar 指标
 ```
 
 <a name="quick-start"></a>
 ## 快速开始
 
-假设你的数据已按 `data/MBench-A-Setup/` 组织（见下一节）：
+假设你的数据已按 `data/MBench-A-Setup/` 组织（见下一节），且已为每段待评视频准备[三维回访所需的 DA3 文件](#spatial-3d-return)：
 
 ```bash
 # 1. 校验该 metric 所需字段在若干样本上是否齐全
 mbench validate data/MBench-A-Setup \
-    --metrics mbencha.environment.spatial_epipolar \
+    --metrics mbencha.environment.spatial_3d_return \
     --models my_model --subsets environment --limit 4
 
 # 2. 跑一次真实评测：单 metric、单 model
 mbench eval data/MBench-A-Setup \
-    --metrics mbencha.environment.spatial_epipolar \
+    --metrics mbencha.environment.spatial_3d_return \
     --models my_model --subsets environment \
     --output runs/my_first_run
 ```
@@ -146,7 +155,7 @@ data/MBench-{A|T}-Setup/
     ├── samples.jsonl                 # 每条 (sample × condition) 一行
     ├── outputs/{subset}/{sample_id}/{condition_id}/video.mp4
     └── artifacts/{subset}/{sample_id}/{condition_id}/da3/results.npz
-                                      # 仅 spatial / object-geometry / causal-action 类 metric 需要
+                                      # spatial / object-geometry / causal-action 类 metric 使用
 ```
 
 四个 subset（`human`、`object`、`environment`、`causal`）与 metric 的子集一一对应。目前，`condition_id` 在 MBench-A 下是 `{action}_{length}`（如 `left_then_right_25s`、`forward_then_backward_10s`），在 MBench-T 下固定为字符串 `text`。你可以根据自己的要求补充新的条件（比如新的相机运动轨迹条件）。
@@ -186,6 +195,7 @@ paths:
 - `environment` / `human`：仅 `media.videos` 必填；分段 caption 有助于 T 侧 trigger 判定。
 
 DA3 相机位姿 artifact 在外部生成 —— 见 [DA3](https://github.com/lemmingforever/DA3)；MBench 只消费它产出的 `results.npz`。
+[三维回访](#spatial-3d-return)和[光照一致性](#lighting-consistency)分别需要与各自采样帧对齐的 DA3 文件。
 
 <a name="evaluation-dimensions"></a>
 ## 评测维度
@@ -198,7 +208,7 @@ DA3 相机位姿 artifact 在外部生成 —— 见 [DA3](https://github.com/le
 | | Human Appearance | `mbencha.entity.human_appearance_consistency` | `mbencht.entity.human_appearance_consistency` |
 | | Object Texture | `mbencha.entity.object_texture_consistency` | `mbencht.entity.object_texture_consistency` |
 | | Object Geometry | `mbencha.entity.object_geometry_consistency` | `mbencht.entity.object_geometry_consistency` |
-| **Environment** | Spatial Epipolar | `mbencha.environment.spatial_epipolar` | `mbencht.environment.spatial_epipolar` |
+| **Environment** | Spatial 3D Return | `mbencha.environment.spatial_3d_return` | `mbencht.environment.spatial_3d_return` |
 | | Spatial Reprojection | `mbencha.environment.spatial_reprojection` | `mbencht.environment.spatial_reprojection` |
 | | Rendering Style | `mbencha.environment.rendering_style` | `mbencht.environment.rendering_style` |
 | | Rendering Lighting | `mbencha.environment.rendering_lighting` | `mbencht.environment.rendering_lighting` |
@@ -222,7 +232,7 @@ DA3 相机位姿 artifact 在外部生成 —— 见 [DA3](https://github.com/le
 
 | 设定 | Trigger 来源 | 默认行为 |
 |---|---|---|
-| **MBench-T** | VLM judge 对 8 帧均匀采样 + caption 分段做判定 | 默认关闭；通过 `--vlm-judge openai-compatible` 显式启用 |
+| **使用语义触发的 MBench-T 指标** | VLM judge 对 8 帧均匀采样 + caption 分段做判定 | 默认关闭；通过 `--vlm-judge openai-compatible` 显式启用 |
 | **MBench-A** | 不使用（动作条件 rollout 在物理上确定性地触发记忆挑战 —— 论文 §App） | 永远关闭，即使传 `--vlm-judge` 也不调 trigger |
 
 通过命令行参数或环境变量配置 VLM：
@@ -241,23 +251,107 @@ mbench eval ... --vlm-judge openai-compatible \
 
 消融场景下传 `--ignore-trigger`，可强制跳过 trigger 门控，即便 `--vlm-judge` 已传也照旁路。
 
+<a name="spatial-3d-return"></a>
+## 三维回访一致性
+
+三维回访一致性衡量相机回到某个场景时，同一可见场景点的三维位置是否一致。对视频均匀采样最多 32 帧，在前后四分之一的帧中选择最多五组不复用帧、且帧间距至少为采样序列一半的帧对。对每组帧对进行双向 SIFT 匹配（比率阈值 0.85），再用深度和位姿进行反投影，并检查匹配点能否在两个视角中可见。每组至少要有五个此类匹配点，并覆盖 8 × 6 网格中的至少三个格子。先以帧对的有效深度中位数归一化各点的三维距离，再分别取格内中位数和各占用格的中位数，得到帧对误差。有效帧对误差的算术平均值为视频误差 $E$，视频可靠性为 $\exp(-E)$。
+
+用实际待评的生成视频，在 `mbench eval` 之前单独准备 NPZ。为复现基准评测，DA3-GIANT-1.1 按每批最多 16 帧独立推理（`process_res=504`、`upper_bound_resize`、`saddle_balanced`）。
+
+```bash
+python scripts/prepare_3d_return_da3.py --video /path/to/video.mp4 \
+    --output /path/to/spatial_3d_return_da3/results.npz
+```
+
+将文件放在 `models/{model_id}/artifacts/environment/{sample_id}/{condition_id}/spatial_3d_return_da3/results.npz`，或在模型的 `samples.jsonl` 里通过 `artifacts.spatial_3d_return_da3.path` 指定路径。评测时会解码视频，核对 NPZ 中记录的采样帧索引和指纹。为兼容基准原评测分数，计算时沿用参考实现，将 DA3 原生的 world-to-camera 矩阵按 camera-to-world 变换解释，也不对齐各批独立推理的坐标系。该分数是空间一致性的近似指标，不能将重建点视为经过验证的同一物理坐标系中的点。
+
+```bash
+mbench eval data/MBench-A-Setup --metrics mbencha.environment.spatial_3d_return \
+    --models my_model --subsets environment --output runs/3d_return_a
+
+mbench eval data/MBench-T-Setup --metrics mbencht.environment.spatial_3d_return \
+    --models my_model --subsets environment \
+    --spatial-trigger-labels labels.jsonl --output runs/3d_return_t
+```
+
+Action 使用预设相机动作，不做语义触发判定。Text 可用 `--spatial-trigger-labels` 读取记录好的触发结果，格式与[光照标签](#lighting-consistency)相同；也可通过 `--vlm-judge openai-compatible` 重新判定。不提供触发来源时，默认将所有 Text 样本视为已触发，仅适用于冒烟测试或消融。
+
+在 `summary.json` 中，`scores.score` 为已触发且至少有一组有效帧对的视频的平均可靠性。`trigger_coverage` 是触发视频占比（Action 为 1），`geometry_coverage` 是已触发视频中具有有效帧对的比例，`effective_coverage` 则是所有待评视频中同时满足这两项条件的比例。Table 2 模型分数为 `100 * scores.m_score`，其中 `m_score` 是平均可靠性与有效覆盖率的调和平均。未触发或无有效帧对的视频没有单视频分数，但仍计入覆盖率的分母。若缺少输入或输入不匹配，则标记为不完整，不报告受影响模型的 M-Score。
+
+复现旧版 Epipolar 分数时，可显式选择 `mbencha.environment.spatial_epipolar` 或 `mbencht.environment.spatial_epipolar`。
+
+<a name="lighting-consistency"></a>
+## 光照一致性
+
+`mbencha.environment.rendering_lighting` 和 `mbencht.environment.rendering_lighting` 沿用原有 ID，使用同一套算法。检测相机离开和返回后，选出一个共同锚点视角，再用深度和相机位姿估计哪些像素对应同一处可见表面。每帧至少需要 1,000 个不同的像素匹配及 3% 的重叠面积，每段视频至少需要 12 个有效帧。基于匹配像素比较亮度，可以减少相机移动引起的构图变化对分数的影响。
+
+视频 `score` 为 $\operatorname{sigmoid}(-0.3z_{\mathrm{exp}}-0.7z_{\mathrm{flicker}})$，范围为 `[0, 1]`，越高越好。两项分别度量 CIELAB 全局明度漂移和随时间变化的闪烁。标准化使用新版 Table 2 为 Text 和 Action 各自固定的均值和标准差，不会按当前评测批次重估。曝光、闪烁、空间亮度残差和色度偏移四项原始诊断值保存在样本元数据中。
+
+请在 `mbench eval` 之前单独准备 DA3 文件。光照指标所用的 NPZ 必须包含 `depth`、`intrinsics`、`extrinsics`、`source_frame_indices` 和 `source_frame_fingerprints`；其中源帧索引和解码像素指纹必须与 MBench 对输入视频均匀采样得到的最多 40 帧一致。将文件保存至 `models/{model_id}/artifacts/environment/{sample_id}/{condition_id}/lighting_da3/results.npz`，或在模型的 `samples.jsonl` 中用 `artifacts.lighting_da3.path` 指定其他路径。若 `artifacts.da3` 指向的现有文件也通过相同检查，同样可用。
+
+```bash
+python scripts/prepare_lighting_da3.py --video /path/to/video.mp4 \
+    --output /path/to/lighting_da3/results.npz
+```
+
+DA3 安装和制备参数见 `python scripts/prepare_lighting_da3.py --help`。为复现 Table 2，v1 沿用原评测的做法：DA3 按每 8 帧独立推理，评分器将 DA3 原生的 world-to-camera 矩阵按 camera-to-world 解释。请保留 DA3 输出的原始矩阵。修正外参约定或对齐不同分块会改变结果，需要另立指标版本并重新标定。
+
+```bash
+# Action：无语义 trigger，仍需通过几何返回检查。
+mbench eval data/MBench-A-Setup \
+    --metrics mbencha.environment.rendering_lighting \
+    --models my_model --subsets environment --output runs/lighting_a
+
+# Text：读取记录好的语义 trigger 标签以复现评测。
+mbench eval data/MBench-T-Setup \
+    --metrics mbencht.environment.rendering_lighting \
+    --models my_model --subsets environment \
+    --lighting-trigger-labels labels.jsonl --output runs/lighting_t
+```
+
+标签文件须覆盖所选的全部 Text 样本，按 `(model_id, item_id)` 匹配，例如 `{"model_id":"my_model","item_id":"environment:scene_001:text","triggered":true}`；`trigger_score` 可选。也可用 `--vlm-judge openai-compatible` 重新判定，但新判定结果可能与 Table 2 记录的标签不同。未提供任何标签或判定器，以及使用 `--ignore-trigger` 的运行，只适用于消融。
+
+每个模型的 `summary.json` 中，`scores.score` 是通过语义触发并具备有效锚点比较的样本的平均可靠性。`trigger_coverage` 是触发样本占比（Action 固定为 `1`），`pose_coverage` 是已触发样本中具备有效锚点比较的比例，`effective_coverage` 是同时满足两项条件的样本在全部应评样本中的比例。Table 2 的光照分数是 `100 * scores.m_score`，其中 `m_score` 是平均可靠性和有效覆盖率的调和平均。语义未触发或者几何上无法评估的样本没有视频分数。文件缺失、文件不匹配或 judge 报错会单独记录；有这类错误的模型不输出 `m_score`。
+
+复现 Table 2 时，请使用原评测生成视频、与之对应的 DA3 文件、记录好的 Text 标签和相同的样本范围。两侧都可以通过 `--lighting-method legacy` 复现旧算法。
+
+<a name="text-interaction"></a>
+## 文本交互
+
+`mbencht.causal.prompt_interaction` 衡量生成视频是否按顺序实现五段文本指令。评测时从视频中均匀采样最多 16 帧 RGB 图像，保留原始帧索引和帧率，以视频形式输入 [Qwen3-VL-4B-Thinking](https://huggingface.co/Qwen/Qwen3-VL-4B-Thinking)。每段指令对应视频时长的五分之一。评测器逐段区分事件缺失或与指令相反、部分实现或时间错位、以及在预期时段和顺序中清晰实现。评分关注事件和指令所要求的相机或环境交互，画面美观度不计入。将五段得分之和除以可能的最高总分，得到 `[0, 1]` 范围内的单视频 `score`。每条视频独立评分，无需单独做语义触发判定。MBench-A 的 Prompt Interaction 仍使用 OpenCLIP。
+
+先安装支持 CUDA 的 PyTorch，再安装该指标所需的额外依赖：
+
+```bash
+pip install -e '.[text-interaction]'
+
+mbench eval data/MBench-T-Setup --metrics mbencht.causal.prompt_interaction \
+    --models my_model --subsets causal --output runs/text_interaction
+```
+
+默认使用 `Qwen/Qwen3-VL-4B-Thinking` 权重和 `cuda:0`。用 `--text-interaction-model /path/to/Qwen3-VL-4B-Thinking` 可指定本地权重，用 `--text-interaction-device cuda:1` 可选择另一块 GPU。该指标不需要 VLM API，即使同时评测其他子集，也只对 causal 样本打分。
+
+指标目录下 `items.jsonl` 的 `score` 是单视频分数。一个模型的全部所选视频都成功评分时，`summary.json` 的 `scores.score` 为视频分数的算术平均值 $S$，`scores.m_score` 为 $S$ 和固定覆盖率 1 的调和平均 $2S/(1+S)$。两项均为 `[0, 1]`，Table II 报告 `100 * scores.m_score`。缺失输入或推理失败会标为无效，受影响的模型不报告 `m_score`。
+
+新版 Table II 的 Text 列覆盖 8 个模型，每个模型 391 个 MBench-T causal 样本，3,128 条视频均成功评分。各模型得分见 [Table II 结果](./README.md#text-interaction-results)。
+
 <a name="score-schema"></a>
 ## 分数 Schema
 
-不论是 A 还是 T、不论 metric 内部计算什么，每个 metric 在 unit、item、summary 三层都吐出**统一**的分数形态：
+两侧的指标在 unit 和 item 层共用以下分数字段。三维回访、光照和 MBench-T 文本交互还会在模型汇总中报告 `m_score`。
 
 | Key | 取值范围 | 何时存在 | 含义 |
 |---|---|---|---|
 | `score` | [0, 1] | 始终（valid 时） | 归一化后的分数。 |
-| `score_raw` | 各自原始单位 | 距离类 / VLM 1-5 分类 metric | 归一化前的原始信号；当 `raw == score` 时省略。 |
-| `triggered` | {0.0, 1.0} | 仅 T 侧 metric | VLM trigger 是否触发（0 → 该样本不参与 reliability 平均）。 |
-| `trigger_score` | [0, 1] | 仅 T 侧 metric | VLM trigger 置信度的归一化值。 |
+| `score_raw` | 各自原始单位 | 有独立原始分数的指标 | 归一化前的原始分数，如距离或文本交互各阶段评分之和。 |
+| `triggered` | {0.0, 1.0} | 使用语义触发的 T 侧指标 | VLM trigger 是否触发（0 → 该样本不参与 reliability 平均）。 |
+| `trigger_score` | [0, 1] | 使用语义触发的 T 侧指标 | VLM trigger 置信度的归一化值。 |
 
 实例（`mbench eval` 执行后）：
 
 ```json
-// mbencha.environment.spatial_epipolar  units.jsonl 一行
-{"unit_id": "...__f12_f48", "scores": {"score": 0.5523, "score_raw": 2.964}}
+// mbencha.environment.spatial_3d_return 的单视频分数
+{"score": 0.7788, "score_raw": 0.25}
 
 // mbencht.causal.progress_correctness  summary.json 中某一组
 {"score": 0.74, "score_raw": 3.7, "triggered": 1.0, "trigger_score": 0.6}
@@ -279,6 +373,7 @@ mbench list-metrics
 
 ```bash
 mbench validate <source> --metrics <csv> [--models …] [--subsets …] [--limit N]
+    [--lighting-method {return-anchor,legacy}]
 ```
 
 任何契约不满足都会非零退出。
@@ -294,6 +389,10 @@ mbench eval <source> --metrics <csv> --output runs/<run_name>
        --vlm-n-frames 8 --vlm-max-retries 3]
     [--workers N]                 # item 维度并行
     [--ignore-trigger]            # 旁路 VLM trigger 门控（仅消融用）
+    [--lighting-method {return-anchor,legacy}]
+    [--lighting-trigger-labels <JSONL>]
+    [--spatial-trigger-labels <JSONL>]
+    [--text-interaction-model <PATH_OR_HF_ID>] [--text-interaction-device <DEVICE>]
     [--no-progress-bar] [--quiet] [--no-log-file]
 ```
 
@@ -312,7 +411,7 @@ import mbench.cli; mbench.cli._bootstrap()    # 注册所有内置插件
 
 adapter = adapter_registry.get("mbench-dir")
 items = adapter.load("data/MBench-A-Setup", subsets=["environment"], limit=4)
-metric = metric_registry.get("mbencha.environment.spatial_epipolar")
+metric = metric_registry.get("mbencha.environment.spatial_3d_return")
 aggregator = aggregator_registry.get("mean")
 
 summary = run_eval(items, [metric], aggregator, "runs/python_api_demo")

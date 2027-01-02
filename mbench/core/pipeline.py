@@ -88,6 +88,8 @@ def validate_items(
     errors: list[ContractViolation] = []
     for item in items:
         for metric in metrics:
+            if not metric.applies_to(item):
+                continue
             result = validate_contract(item, metric.contract)
             if not result.satisfied:
                 artifact_producers = _suggest_artifact_producers(result.missing)
@@ -132,7 +134,6 @@ def run_eval(
     writer.write_items([{"item_id": it.item_id, "model_id": it.model_id} for it in items])
 
     run_summary: dict[str, Any] = {}
-    total_items = len(items)
     total_metrics = len(metrics)
     progress_every = max(1, int(progress_every))
     show_bar = progress and (progress_bar if progress_bar is not None else True)
@@ -148,9 +149,11 @@ def run_eval(
         logger.log(message, to_console=to_console, to_file=to_file)
 
     try:
-        log(f"[mbench] starting eval: {total_items} items, {total_metrics} metrics -> {output_dir}")
+        log(f"[mbench] starting eval: {len(items)} items, {total_metrics} metrics -> {output_dir}")
         log(f"[mbench] metrics: {', '.join(metric.name for metric in metrics)}")
         for metric_idx, metric in enumerate(metrics, start=1):
+            metric_items = [item for item in items if metric.applies_to(item)]
+            total_items = len(metric_items)
             metric_start = time.monotonic()
             log(f"[mbench] metric {metric_idx}/{total_metrics} start: {metric.name}")
             all_units: list[UnitResult] = []
@@ -171,7 +174,7 @@ def run_eval(
             def _evaluate_with_contract(item: EvaluationItem, item_idx: int) -> tuple[int, list[UnitResult], ItemResult | None, bool]:
                 """Evaluate with contract validation. Returns (idx, units, item_result, skipped)."""
                 if not skip_validation:
-                    if not validate_contract(item, metric.contract).satisfied:
+                    if not validate_contract(item, metric.eval_contract).satisfied:
                         skipped_unit = UnitResult(
                             item_id=item.item_id, metric=metric.name,
                             unit_type="skipped_contract",
@@ -193,7 +196,7 @@ def run_eval(
                 with ThreadPoolExecutor(max_workers=workers) as executor:
                     futures = {
                         executor.submit(_evaluate_with_contract, item, i): i
-                        for i, item in enumerate(items, start=1)
+                        for i, item in enumerate(metric_items, start=1)
                     }
                     for future in as_completed(futures):
                         idx, units, item_result, skipped = future.result()
@@ -204,7 +207,7 @@ def run_eval(
 
                 # Collect in order
                 for item_idx in range(1, total_items + 1):
-                    item = items[item_idx - 1]
+                    item = metric_items[item_idx - 1]
                     units, item_result, skipped = results[item_idx]
                     if skipped:
                         all_units.extend(units)
@@ -226,7 +229,7 @@ def run_eval(
                     )
                     log(outcome, to_console=(item_idx % progress_every == 0), to_file=True)
             else:
-                for item_idx, item in enumerate(items, start=1):
+                for item_idx, item in enumerate(metric_items, start=1):
                     should_log_console = (
                         not show_bar
                         and (item_idx == 1 or item_idx == total_items or item_idx % progress_every == 0)
@@ -239,7 +242,7 @@ def run_eval(
                         to_file=True,
                     )
                     if not skip_validation:
-                        contract_result = validate_contract(item, metric.contract)
+                        contract_result = validate_contract(item, metric.eval_contract)
                         if not contract_result.satisfied:
                             skipped = UnitResult(
                                 item_id=item.item_id, metric=metric.name,
@@ -287,7 +290,7 @@ def run_eval(
 
             pbar.close()
 
-            summary = aggregator.aggregate(metric.name, all_items)
+            summary = metric.aggregate_summary(all_items, aggregator)
             writer.write_metric_results(metric.name, all_units, all_items, summary)
             run_summary[metric.name] = asdict(summary)
             metric_elapsed = time.monotonic() - metric_start
@@ -305,7 +308,7 @@ def run_eval(
                         to_file=True,
                     )
 
-        log(f"[mbench] eval finished: {total_items} items, {total_metrics} metrics")
+        log(f"[mbench] eval finished: {len(items)} items, {total_metrics} metrics")
         return run_summary
     finally:
         logger.close()

@@ -31,6 +31,8 @@ from mbench.metrics.environment_calculations import (
     read_image_at_depth_res,
 )
 from mbench.metrics.metric_math import finite_mean
+from mbench.metrics.lighting_metric import ReturnAnchorLightingMetric
+from mbench.metrics.spatial_return_metric import Spatial3DReturnMetric, TSpatial3DReturnMetric
 from mbench.metrics.video_io import first_video_path, sample_bgr_frames
 
 ENV_TRIGGER_SCORE_KEYS = (
@@ -457,10 +459,11 @@ class _StyleMetricBundle:
         return float(sum(dists) / len(dists))
 
 
-class RenderingLightingConsistencyMetric(Metric):
+class RenderingLightingConsistencyMetric(ReturnAnchorLightingMetric):
     name = A_ENV_RENDERING_LIGHTING_METRIC
-    description = "Rendering lighting consistency via mirrored temporal segment LAB statistics."
+    description = "Return-anchor Lighting for Action rollouts (no semantic trigger)."
     unit_type = "video"
+    lighting_side = "A"
     score_keys = (
         "lighting_score",
         "lighting_distance",
@@ -468,11 +471,9 @@ class RenderingLightingConsistencyMetric(Metric):
         "color_shift_distance",
     )
 
-    @property
-    def contract(self) -> InputContract:  # type: ignore[override]
-        return InputContract.from_field_paths(required=["media.videos"])
-
     def evaluate(self, item: EvaluationItem, **kwargs: Any) -> list[UnitResult]:
+        if self.lighting_method == "return-anchor":
+            return self._evaluate_return_anchor(item, **kwargs)
         try:
             scores = compute_lighting_consistency(
                 first_video_path(item),
@@ -502,6 +503,8 @@ class RenderingLightingConsistencyMetric(Metric):
             ]
 
     def aggregate_item(self, item: EvaluationItem, units: list[UnitResult]) -> ItemResult:
+        if self.lighting_method == "return-anchor" and units:
+            return self._aggregate_return_anchor(item, units)
         if not units:
             return ItemResult(
                 item_id=item.item_id,
@@ -591,6 +594,7 @@ def _cached_style_metric_bundle() -> "_StyleMetricBundle":
 
 
 A_ENVIRONMENT_METRICS = (
+    Spatial3DReturnMetric,
     SpatialEpipolarMetric,
     SpatialReprojectionMetric,
     RenderingStyleConsistencyMetric,
@@ -869,22 +873,20 @@ class TRenderingStyleConsistencyMetric(_VEnvironmentDA3PairMetric):
         )
 
 
-class TRenderingLightingConsistencyMetric(Metric):
+class TRenderingLightingConsistencyMetric(ReturnAnchorLightingMetric):
     name = T_ENV_RENDERING_LIGHTING_METRIC
-    description = "MBench-T rendering lighting consistency using the A lighting calculation."
+    description = "Return-anchor Lighting for Text continuations with semantic trigger support."
     unit_type = "video"
+    lighting_side = "T"
     score_keys = ENV_TRIGGER_SCORE_KEYS + ENV_RELIABILITY_SCORE_KEYS + (
         "lighting_score",
         "lighting_distance",
         "luminance_distance",
         "color_shift_distance",
     )
-    contract = InputContract.from_field_paths(
-        required=["media.videos"],
-        optional=["annotations.prompt", "annotations.prompt_segments", "metadata.caption_segments"],
-    )
-
     def evaluate(self, item: EvaluationItem, **kwargs: Any) -> list[UnitResult]:
+        if self.lighting_method == "return-anchor":
+            return self._evaluate_return_anchor(item, **kwargs)
         # judge is optional: when absent the trigger gate is bypassed
         # uniformly via judge_vlm_trigger_for_item. Raw consistency is always
         # computed.
@@ -947,6 +949,8 @@ class TRenderingLightingConsistencyMetric(Metric):
             )]
 
     def aggregate_item(self, item: EvaluationItem, units: list[UnitResult]) -> ItemResult:
+        if self.lighting_method == "return-anchor" and units:
+            return self._aggregate_return_anchor(item, units)
         if not units:
             return ItemResult(
                 item_id=item.item_id,
@@ -1034,6 +1038,7 @@ def _v_environment_pair_unit(
 
 
 T_ENVIRONMENT_METRICS = (
+    TSpatial3DReturnMetric,
     TSpatialEpipolarMetric,
     TSpatialReprojectionMetric,
     TRenderingStyleConsistencyMetric,

@@ -28,6 +28,7 @@ class InputContract:
     required: list[ContractField] = field(default_factory=list)
     optional: list[ContractField] = field(default_factory=list)
     description: str = ""
+    required_any: list[tuple[str, ...]] = field(default_factory=list)
 
     @classmethod
     def from_field_paths(
@@ -56,6 +57,9 @@ def validate_contract(item: EvaluationItem, contract: InputContract) -> Validati
     for f in contract.required:
         if not item.has_field(f.path):
             missing.append(f.path)
+    for alternatives in contract.required_any:
+        if not any(item.has_field(path) for path in alternatives):
+            missing.append(" or ".join(alternatives))
 
     available_opt: list[str] = []
     missing_opt: list[str] = []

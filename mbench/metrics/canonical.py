@@ -165,7 +165,6 @@ CANONICAL_PROJECTIONS: dict[str, ScoreFn] = {
     "mbencht.environment.rendering_style": _style,
     "mbencht.environment.rendering_lighting": _lighting,
     # MBench-T causal
-    "mbencht.causal.prompt_interaction": _prompt_interaction,
     "mbencht.causal.state_progress": _state_progress,
     "mbencht.causal.progress_correctness": _progress_correctness,
 }

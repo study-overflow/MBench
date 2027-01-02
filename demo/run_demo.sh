@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # MBench end-to-end demo
 #
-# Runs every registered MBench metric on 4 demo samples per side (8 total),
+# Runs the current benchmark metrics on 4 demo samples per side (8 total),
 # covering all four subsets (causal / environment / human / object) on both
 # MBench-A and MBench-T.
 #
@@ -20,6 +20,11 @@
 #   export MBENCH_VLM_MODEL=...
 # (Otherwise T-side trigger-gated metrics report raw-only scores; see the
 # "Trigger gating" section in the top-level README.)
+#
+# To also run Qwen Text Interaction, install the text-interaction extra on a
+# CUDA host and set MBENCH_DEMO_TEXT_INTERACTION=1. Optional:
+#   export MBENCH_TEXT_INTERACTION_MODEL=/path/to/Qwen3-VL-4B-Thinking
+#   export MBENCH_TEXT_INTERACTION_DEVICE=cuda:1
 
 set -uo pipefail
 
@@ -61,7 +66,7 @@ A_METRICS=(
   "mbencha.entity.human_appearance_consistency"
   "mbencha.entity.object_texture_consistency"
   "mbencha.entity.object_geometry_consistency"
-  "mbencha.environment.spatial_epipolar"
+  "mbencha.environment.spatial_3d_return"
   "mbencha.environment.spatial_reprojection"
   "mbencha.environment.rendering_style"
   "mbencha.environment.rendering_lighting"
@@ -75,7 +80,7 @@ T_METRICS=(
   "mbencht.entity.human_appearance_consistency"
   "mbencht.entity.object_texture_consistency"
   "mbencht.entity.object_geometry_consistency"
-  "mbencht.environment.spatial_epipolar"
+  "mbencht.environment.spatial_3d_return"
   "mbencht.environment.spatial_reprojection"
   "mbencht.environment.rendering_style"
   "mbencht.environment.rendering_lighting"
@@ -94,8 +99,27 @@ run_metric() {
   local log_file="$LOG_DIR/${side}__${metric}.log"
 
   printf "[demo] %s / %-50s " "$side" "$metric"
+  local metric_args=()
+  if [[ "$metric" == *.rendering_lighting || "$metric" == *.spatial_3d_return ]]; then
+    metric_args=(--subsets environment)
+  elif [[ "$metric" == mbencht.causal.prompt_interaction ]]; then
+    if [[ "${MBENCH_DEMO_TEXT_INTERACTION:-0}" != 1 ]]; then
+      printf "— skip  (Qwen Text Interaction disabled)\n"
+      SKIP+=("$side/$metric — Qwen Text Interaction disabled")
+      return
+    fi
+    metric_args=(--subsets causal)
+    if [[ -n "${MBENCH_TEXT_INTERACTION_MODEL:-}" ]]; then
+      metric_args+=(--text-interaction-model "$MBENCH_TEXT_INTERACTION_MODEL")
+    fi
+    if [[ -n "${MBENCH_TEXT_INTERACTION_DEVICE:-}" ]]; then
+      metric_args+=(--text-interaction-device "$MBENCH_TEXT_INTERACTION_DEVICE")
+    fi
+  fi
+
   if "${MBENCH[@]}" eval "$data_dir" \
        --metrics "$metric" \
+       "${metric_args[@]}" \
        --output "$out_dir" \
        --quiet --no-progress-bar > "$log_file" 2>&1; then
     # Count valid items in items.jsonl. valid=False items also land there
@@ -117,6 +141,11 @@ run_metric() {
       # Sniff for the most likely cause from the log
       local cause="no valid items"
       if grep -q "missing=artifacts.da3" "$log_file"; then cause="missing DA3 artifact"; fi
+      if grep -qi 'missing DA3 lighting artifact\|unreadable DA3 lighting artifact' "$log_file"; then cause="missing or unaligned Lighting DA3 artifact"; fi
+      if [[ "$metric" == *.spatial_3d_return && -f "$items_file" ]]; then
+        if grep -q '"status": "artifact_error"' "$items_file"; then cause="missing or unaligned 3D Return DA3 artifact"; fi
+        if grep -q '"status": "no_valid_pairs"' "$items_file"; then cause="3D Return: no valid frame pairs"; fi
+      fi
       if grep -q "no valid frame-pair scores" "$log_file"; then cause="SIFT/DA3: no valid frame-pair scores"; fi
       if grep -q "missing required keyword argument: judge" "$log_file"; then cause="VLM judge not configured (--vlm-judge)"; fi
       if grep -q "NVIDIA driver" "$log_file"; then cause="no GPU / CUDA driver"; fi
